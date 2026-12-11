@@ -333,6 +333,9 @@ type TimelineData interface {
     GetRange(ctx context.Context, keys []string, start, end time.Time, opts QueryOptions) ([][]*TimeValue, error)
     GetLatest(ctx context.Context, keys []string, opts QueryOptions) ([]map[string]*FieldTimeValue, error)
     
+    // GetRange/GetAffectedRange snapshots may share *FieldTimeValue pointers
+    // for unchanged fields: treat query results as read-only.
+
     // Timeline returns per-field time series: map[fieldName][]*FieldTimeValue
     Timeline(ctx context.Context, key string, opts QueryOptions) (map[string][]*FieldTimeValue, error)
     GetAffectedRange(ctx context.Context, key string, insertedAt time.Time, opts QueryOptions) ([]*TimeValue, error)
@@ -384,8 +387,8 @@ type FilterOptions struct {
 
 // TimeValue represents a complete state snapshot at a point in time
 type TimeValue struct {
-    Time   time.Time
-    Values map[string]*FieldTimeValue // Field name -> value with timestamp
+    Time  time.Time
+    Value map[string]*FieldTimeValue // Field name -> value with timestamp
 }
 ```
 
@@ -840,7 +843,7 @@ cli := redis.NewClient("localhost:6379", "pass", 0,
 ## Testing
 
 ```bash
-# Run unit tests
+# Run unit tests (Redis timeline tests run here too and need Redis)
 make test
 
 # Run integration tests (requires Redis)
@@ -852,6 +855,18 @@ make test/bench
 # Run specific test
 go test ./pkg/client/mem/... -run TestBucket -v
 ```
+
+Every Redis test connects to `REDIS_ADDR` (default `localhost:6379`) and writes and deletes
+keys there. Point it at a disposable instance:
+
+```bash
+docker run -d --rm --name cache-test-redis -p 16379:6379 redis:7-alpine
+REDIS_ADDR=localhost:16379 make test
+```
+
+Timeline behaviour is specified once in `pkg/client/test`: `TimelineTestSuite` (functional) and
+`TimelineBenchSuite` (benchmarks) run unchanged against both the memory and Redis backends, so
+add new timeline cases there to keep the two implementations equivalent.
 
 ## Project Structure
 
@@ -876,7 +891,7 @@ cache/
 
 ## Requirements
 
-- Go 1.23 or higher
+- Go 1.20 or higher
 - Redis server 6.2 or higher (for Redis backend; Timeline uses Lua scripting and `ZADD GT`)
 
 ## Dependencies
