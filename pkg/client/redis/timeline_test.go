@@ -480,3 +480,30 @@ func TestRedisTimeline_UnreachableServer(t *testing.T) {
 	_, err = tl.GetLatest(ctx, keys, model.QueryOptions{})
 	assert.Error(t, err, "field discovery failure must be returned")
 }
+
+// TestRedisTimeline_KeyFormatAndMemberCodec pins the storage layout, which
+// must stay readable across versions.
+func TestRedisTimeline_KeyFormatAndMemberCodec(t *testing.T) {
+	assert.Equal(t, "T@tl/K/", formatTimelineKeys("tl"))
+	assert.Equal(t, "T@tl/F/", formatTimelineFields("tl"))
+	assert.Equal(t, "T@tl/K/k/F/f", formatTimelineField("tl", "k", "f"))
+	assert.Equal(t, "T@tl/L/", formatTimelineLabels("tl"))
+	assert.Equal(t, "T@tl/L/l", formatTimelineLabel("tl", "l"))
+	assert.Equal(t, "T@tl/K/k/L/", formatTimelineKeyLabels("tl", "k"))
+	assert.Equal(t, "T@tl/TSG/", formatTimelineGlobalTS("tl"))
+
+	for _, c := range []struct {
+		ts    int64
+		value string
+	}{{1704067200000000, "v"}, {-5, ""}, {0, "a:b:c"}} {
+		m := encodeMember(c.ts, c.value)
+		ts, v, err := decodeMember(m)
+		require.NoError(t, err)
+		assert.Equal(t, c.ts, ts)
+		assert.Equal(t, c.value, v)
+	}
+	_, _, err := decodeMember("no-separator")
+	assert.Error(t, err)
+	_, _, err = decodeMember("x:1")
+	assert.Error(t, err)
+}

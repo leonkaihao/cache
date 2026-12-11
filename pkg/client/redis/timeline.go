@@ -32,49 +32,50 @@ type redisTimeline struct {
 // T@{name}/GTS                         - ZSET: key -> latest timestamp (for AfterTs filtering)
 
 func formatTimelineKeys(name string) string {
-	return fmt.Sprintf("%s%s/%s", consts.TIMELINE_PREFIX, name, consts.KEYS_PREFIX)
+	return consts.TIMELINE_PREFIX + name + "/" + consts.KEYS_PREFIX
 }
 
 func formatTimelineFields(name string) string {
-	return fmt.Sprintf("%s%s/%s", consts.TIMELINE_PREFIX, name, consts.FIELDS_PREFIX)
+	return consts.TIMELINE_PREFIX + name + "/" + consts.FIELDS_PREFIX
 }
 
 func formatTimelineField(name, key, field string) string {
-	return fmt.Sprintf("%s%s/%s%s/%s%s", consts.TIMELINE_PREFIX, name, consts.KEYS_PREFIX, key, consts.FIELDS_PREFIX, field)
+	return consts.TIMELINE_PREFIX + name + "/" + consts.KEYS_PREFIX + key + "/" + consts.FIELDS_PREFIX + field
 }
 
 func formatTimelineLabels(name string) string {
-	return fmt.Sprintf("%s%s/%s", consts.TIMELINE_PREFIX, name, consts.LABELS_PREFIX)
+	return consts.TIMELINE_PREFIX + name + "/" + consts.LABELS_PREFIX
 }
 
 func formatTimelineLabel(name, label string) string {
-	return fmt.Sprintf("%s%s/%s%s", consts.TIMELINE_PREFIX, name, consts.LABELS_PREFIX, label)
+	return consts.TIMELINE_PREFIX + name + "/" + consts.LABELS_PREFIX + label
 }
 
 func formatTimelineKeyLabels(name, key string) string {
-	return fmt.Sprintf("%s%s/%s%s/%s", consts.TIMELINE_PREFIX, name, consts.KEYS_PREFIX, key, consts.LABELS_PREFIX)
+	return consts.TIMELINE_PREFIX + name + "/" + consts.KEYS_PREFIX + key + "/" + consts.LABELS_PREFIX
 }
 
 func formatTimelineGlobalTS(name string) string {
-	return fmt.Sprintf("%s%s/%s", consts.TIMELINE_PREFIX, name, consts.GLOBAL_TS_SUFFIX)
+	return consts.TIMELINE_PREFIX + name + "/" + consts.GLOBAL_TS_SUFFIX
 }
 
-// encodeMember encodes timestamp and value into ZSET member format: "{ts}:{value}"
+// encodeMember encodes timestamp and value into ZSET member format: "{ts}:{value}".
+// appendScript builds the same format in Lua.
 func encodeMember(tsMicros int64, value string) string {
-	return fmt.Sprintf("%d:%s", tsMicros, value)
+	return strconv.FormatInt(tsMicros, 10) + ":" + value
 }
 
-// decodeMember decodes ZSET member format "{ts}:{value}" into timestamp and value
+// decodeMember decodes ZSET member format "{ts}:{value}" into timestamp and value.
 func decodeMember(member string) (int64, string, error) {
-	parts := strings.SplitN(member, ":", 2)
-	if len(parts) != 2 {
+	sep := strings.IndexByte(member, ':')
+	if sep < 0 {
 		return 0, "", fmt.Errorf("invalid member format: %s", member)
 	}
-	ts, err := strconv.ParseInt(parts[0], 10, 64)
+	ts, err := strconv.ParseInt(member[:sep], 10, 64)
 	if err != nil {
 		return 0, "", fmt.Errorf("invalid timestamp in member: %s", member)
 	}
-	return ts, parts[1], nil
+	return ts, member[sep+1:], nil
 }
 
 // normalizeTimestamp truncates a time.Time to microsecond precision and returns microseconds since epoch.
@@ -348,6 +349,7 @@ func (t *redisTimeline) pointQuery(ctx context.Context, keys []string, opts mode
 			continue
 		}
 		var state map[string]*model.FieldTimeValue
+		var vals []model.FieldTimeValue // one backing array for the key's values
 		for j, field := range fields {
 			cmd := cmds[i*nf+j]
 			if err := cmdErr(cmd); err != nil {
@@ -365,8 +367,10 @@ func (t *redisTimeline) pointQuery(ctx context.Context, keys []string, opts mode
 			}
 			if state == nil {
 				state = make(map[string]*model.FieldTimeValue, nf)
+				vals = make([]model.FieldTimeValue, 0, nf)
 			}
-			state[field] = &model.FieldTimeValue{Time: time.UnixMicro(ts), Value: value}
+			vals = append(vals, model.FieldTimeValue{Time: time.UnixMicro(ts), Value: value})
+			state[field] = &vals[len(vals)-1]
 		}
 		results[i] = state
 	}
@@ -752,63 +756,74 @@ func (t *redisTimeline) KeyLabels(ctx context.Context, key string) (model.LabelS
 	return ls, nil
 }
 
-// Remove removes the specified keys from the timeline, cleaning up label indexes and field data.
+// Remove removes the specified keys from the timeline, cleaning up label
+// indexes and field data. Two round trips for any number of keys: one reads
+// the timeline's field set and the keys' labels, one deletes. Field ZSET
+// names are derived from the field set, so no keyspace SCAN is needed and
+// key names are never interpreted as glob patterns.
 func (t *redisTimeline) Remove(ctx context.Context, keys []string) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	default:
 	}
+	if len(keys) == 0 {
+		return nil
+	}
 
-	redisCli := t.cli.getRedisCli()
+	rc := t.cli.getRedisCli()
 	keysKey := formatTimelineKeys(t.name)
 	globalTSKey := formatTimelineGlobalTS(t.name)
 
-	for _, key := range keys {
-		// Read forward label index to clean up inverted index.
-		keyLabelsKey := formatTimelineKeyLabels(t.name, key)
-		labels, err := redisCli.SMembers(ctx, keyLabelsKey).Result()
-		if err != nil && err != redis.Nil {
-			return fmt.Errorf("failed to read labels for key %s: %w", key, err)
+	pipe := rc.Pipeline()
+	fieldsCmd := pipe.SMembers(ctx, formatTimelineFields(t.name))
+	labelCmds := make([]*redis.StringSliceCmd, len(keys))
+	for i, key := range keys {
+		labelCmds[i] = pipe.SMembers(ctx, formatTimelineKeyLabels(t.name, key))
+	}
+	if err := execPipe(ctx, pipe); err != nil {
+		return fmt.Errorf("failed to read keys to remove: %w", err)
+	}
+	if err := cmdErr(fieldsCmd); err != nil {
+		return fmt.Errorf("failed to get timeline fields: %w", err)
+	}
+	maxLabels := 0
+	for i, cmd := range labelCmds {
+		if err := cmdErr(cmd); err != nil {
+			return fmt.Errorf("failed to read labels for key %s: %w", keys[i], err)
 		}
-
-		// Find all field keys for this key
-		pattern := formatTimelineField(t.name, key, "*")
-		var fieldKeys []string
-		iter := redisCli.Scan(ctx, 0, pattern, 0).Iterator()
-		for iter.Next(ctx) {
-			fieldKeys = append(fieldKeys, iter.Val())
-		}
-		if err := iter.Err(); err != nil {
-			return fmt.Errorf("failed to scan field keys: %w", err)
-		}
-
-		pipe := redisCli.Pipeline()
-
-		// Remove key from each inverted label set.
-		for _, label := range labels {
-			pipe.SRem(ctx, formatTimelineLabel(t.name, label), key)
-		}
-
-		// Delete the forward label index for this key.
-		pipe.Del(ctx, keyLabelsKey)
-
-		// Remove from keys set.
-		pipe.SRem(ctx, keysKey, key)
-
-		// Remove from global timestamp index.
-		pipe.ZRem(ctx, globalTSKey, key)
-
-		// Delete all field ZSETs
-		for _, fieldKey := range fieldKeys {
-			pipe.Del(ctx, fieldKey)
-		}
-
-		if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
-			return fmt.Errorf("failed to remove key %s: %w", key, err)
+		if n := len(cmd.Val()); n > maxLabels {
+			maxLabels = n
 		}
 	}
+	fields := fieldsCmd.Val()
 
+	cmds := make([][]redis.Cmder, len(keys))
+	keyErrs := execPerKey(ctx, rc, len(keys), 3+maxLabels, func(p redis.Pipeliner, i int) {
+		key := keys[i]
+		for _, label := range labelCmds[i].Val() {
+			cmds[i] = append(cmds[i], p.SRem(ctx, formatTimelineLabel(t.name, label), key))
+		}
+		dead := make([]string, 0, 1+len(fields))
+		dead = append(dead, formatTimelineKeyLabels(t.name, key))
+		for _, field := range fields {
+			dead = append(dead, formatTimelineField(t.name, key, field))
+		}
+		cmds[i] = append(cmds[i],
+			p.Unlink(ctx, dead...),
+			p.SRem(ctx, keysKey, key),
+			p.ZRem(ctx, globalTSKey, key))
+	})
+	for i, key := range keys {
+		if keyErrs != nil && keyErrs[i] != nil {
+			return fmt.Errorf("failed to remove key %s: %w", key, keyErrs[i])
+		}
+		for _, cmd := range cmds[i] {
+			if err := cmdErr(cmd); err != nil {
+				return fmt.Errorf("failed to remove key %s: %w", key, err)
+			}
+		}
+	}
 	return nil
 }
 
