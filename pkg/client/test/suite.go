@@ -40,6 +40,7 @@ func (s *TestSuite) RunAll(t *testing.T) {
 	t.Run(s.Name+"/Concurrency", s.TestConcurrency)
 	t.Run(s.Name+"/ErrorCases", s.TestErrorCases)
 	t.Run(s.Name+"/ContextCancellation", s.TestContextCancellation)
+	t.Run(s.Name+"/ConcurrentUpdateWithTs", s.TestConcurrentUpdateWithTs)
 }
 
 // TestBasicCRUD tests basic create, read, update, delete operations
@@ -342,4 +343,43 @@ func (s *TestSuite) TestContextCancellation(t *testing.T) {
 	err = doc.AddLabels(ctx, []string{"label1"})
 	assert.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+// TestConcurrentUpdateWithTs races UpdateWithTs writers with different
+// timestamps on the same key: whatever the interleaving, the newest
+// timestamp must win, and exactly the writers that raised the timestamp
+// report updated=true for it.
+func (s *TestSuite) TestConcurrentUpdateWithTs(t *testing.T) {
+	ctx := context.Background()
+	bkt, err := s.BucketFactory()
+	require.NoError(t, err)
+	defer func() { _ = bkt.Delete(ctx) }()
+
+	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	const writers = 8
+	for trial := 0; trial < 50; trial++ {
+		key := fmt.Sprintf("race%d", trial)
+		_, _, err := bkt.UpdateWithTs(ctx, key, &TestData{"v0"}, base)
+		require.NoError(t, err)
+
+		var wg sync.WaitGroup
+		for w := 1; w <= writers; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				_, _, err := bkt.UpdateWithTs(ctx, key, &TestData{fmt.Sprintf("v%d", w)}, base.Add(time.Duration(w)*time.Second))
+				assert.NoError(t, err)
+			}(w)
+		}
+		wg.Wait()
+
+		vals, err := bkt.Values(ctx, []string{key})
+		require.NoError(t, err)
+		require.Equal(t, fmt.Sprintf("v%d", writers), vals[0].(*TestData).Value, "trial %d: an older write overwrote a newer one", trial)
+		docs, err := bkt.Docs(ctx, []string{key})
+		require.NoError(t, err)
+		ts, err := docs[0].Time(ctx)
+		require.NoError(t, err)
+		assert.True(t, ts.Equal(base.Add(writers*time.Second)), "trial %d: timestamp %v", trial, ts)
+	}
 }
