@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Bucket (redis)**: a label containing `,` was split into several labels and could not be cleaned
   up on delete. Labels are now escaped in storage (`%`→`%25`, `,`→`%2C`); labels without those
   characters are stored exactly as before.
+- **Bucket (mem)**: `Remove` left the removed docs usable: a doc handle the caller still held could
+  read its value and add labels, which put the removed key back into the label index; `Keys` then
+  returned it, and an AND label filter panicked with a nil-pointer dereference. Removed docs are now
+  marked deleted (operations fail, as after `Delete`) and their expiry timers are stopped.
 - **Module path** is now `github.com/leonkaihao/cache/v3`. `go.mod` still declared `/v2` while the
   release was tagged v3.0.0, so Go modules rejected that tag and v3 could not be installed.
   Update imports from `github.com/leonkaihao/cache/v2/...` to `github.com/leonkaihao/cache/v3/...`.

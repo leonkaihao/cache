@@ -44,6 +44,7 @@ func (s *TestSuite) RunAll(t *testing.T) {
 	t.Run(s.Name+"/ConcurrentClientRegistry", s.TestConcurrentClientRegistry)
 	t.Run(s.Name+"/ConcurrentLabels", s.TestConcurrentLabels)
 	t.Run(s.Name+"/LabelSpecialCharacters", s.TestLabelSpecialCharacters)
+	t.Run(s.Name+"/RemovedDocIsGone", s.TestRemovedDocIsGone)
 }
 
 // TestBasicCRUD tests basic create, read, update, delete operations
@@ -506,4 +507,40 @@ func (s *TestSuite) TestLabelSpecialCharacters(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, keys, "label %q must be cleaned up on delete", l)
 	}
+}
+
+// TestRemovedDocIsGone checks that after Bucket.Remove a doc handle the
+// caller still holds cannot resurrect the key or its label index entries.
+func (s *TestSuite) TestRemovedDocIsGone(t *testing.T) {
+	ctx := context.Background()
+	bkt, err := s.BucketFactory()
+	require.NoError(t, err)
+	defer func() { _ = bkt.Delete(ctx) }()
+
+	doc, err := bkt.Update(ctx, "gone", &TestData{"v"})
+	require.NoError(t, err)
+	require.NoError(t, doc.AddLabels(ctx, []string{"x"}))
+	_, err = bkt.Update(ctx, "kept", &TestData{"v"})
+	require.NoError(t, err)
+	docs, err := bkt.Docs(ctx, []string{"kept"})
+	require.NoError(t, err)
+	require.NoError(t, docs[0].AddLabels(ctx, []string{"x"}))
+
+	require.NoError(t, bkt.Remove(ctx, []string{"gone"}))
+
+	assert.Error(t, doc.AddLabels(ctx, []string{"x", "y"}), "labelling a removed doc must fail")
+	_, err = doc.Val(ctx)
+	assert.Error(t, err, "reading a removed doc must fail")
+
+	for _, filter := range [][][]string{{{"x"}}, {{"y"}}, {{"x"}, {"x"}}, {{"x", "y"}, {"y"}}} {
+		keys, err := bkt.Keys(ctx, model.FilterOptions{LabelFilter: filter})
+		require.NoError(t, err, "filter %v", filter)
+		assert.NotContains(t, keys, "gone", "filter %v", filter)
+	}
+	all, err := bkt.Keys(ctx, model.FilterOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"kept"}, all)
+	vals, err := bkt.Values(ctx, []string{"gone"})
+	require.NoError(t, err)
+	assert.Nil(t, vals[0])
 }

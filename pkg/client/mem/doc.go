@@ -157,7 +157,7 @@ func (doc *cacheDoc[T]) AddLabels(ctx context.Context, labelsOrig []string) erro
 	doc.Unlock()
 
 	if bucket != nil && len(validLabels) > 0 {
-		bucket.addLabels(doc.key, validLabels)
+		bucket.addLabels(doc, validLabels)
 	}
 
 	return nil
@@ -227,6 +227,18 @@ func (doc *cacheDoc[T]) Delete(ctx context.Context) error {
 		bucket.removeLabels(doc.key, labels)
 	}
 	return bucket.Remove(ctx, []string{doc.key})
+}
+
+// markDeleted detaches the doc from its bucket and stops its expiry timer.
+// The caller must not hold doc's lock.
+func (doc *cacheDoc[T]) markDeleted() {
+	doc.Lock()
+	defer doc.Unlock()
+	doc.bucket = nil
+	if doc.expirer != nil {
+		doc.expirer.Stop()
+		doc.expirer = nil
+	}
 }
 
 func (doc *cacheDoc[T]) Expire(d time.Duration, onExpire func(model.CacheDoc)) error {
