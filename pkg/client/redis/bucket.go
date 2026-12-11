@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/leonkaihao/cache/v3/internal/expiry"
 	"github.com/leonkaihao/cache/v3/pkg/consts"
 	"github.com/leonkaihao/cache/v3/pkg/model"
 	goredis "github.com/redis/go-redis/v9"
@@ -15,6 +16,7 @@ type bucket[T any] struct {
 	cli     *client
 	coder   model.Coder
 	timeout time.Duration
+	timers  expiry.Timers // expiry per key, shared by all doc handles
 }
 
 func NewBucket[T any](cli model.CacheClient, name string, coder model.Coder) (model.CacheBucket, error) {
@@ -300,6 +302,7 @@ func (bkt *bucket[T]) Delete(ctx context.Context) error {
 // Clear is intended for startup/reload scenarios. It is non-atomic - keys added
 // during the scan may not be deleted. All keys matching "B@{name}/*" are removed.
 func (bkt *bucket[T]) clear(ctx context.Context) error {
+	bkt.timers.CancelAll()
 	ctx, cancel := context.WithTimeout(ctx, bkt.timeout)
 	defer cancel()
 

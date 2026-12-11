@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/leonkaihao/cache/v3/pkg/model"
@@ -18,11 +17,11 @@ const (
 	CACHEDOC_TS     = "ts"
 )
 
+// cacheDoc is a handle to the doc stored under key; any number of handles
+// may refer to the same key.
 type cacheDoc[T any] struct {
-	sync.RWMutex
-	bucket  *bucket[T]
-	key     string
-	expirer *time.Timer
+	bucket *bucket[T]
+	key    string
 }
 
 func NewCacheDoc[T any](bucket *bucket[T], key string) *cacheDoc[T] {
@@ -310,12 +309,7 @@ func (doc *cacheDoc[T]) Delete(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, doc.bucket.timeout)
 	defer cancel()
 
-	doc.Lock()
-	if doc.expirer != nil {
-		doc.expirer.Stop()
-		doc.expirer = nil
-	}
-	doc.Unlock()
+	doc.bucket.timers.Cancel(doc.key)
 
 	redisCli := doc.bucket.cli.getRedisCli()
 	newKey := formatDocKey(doc.bucket, doc.key)
@@ -341,35 +335,20 @@ func (doc *cacheDoc[T]) Delete(ctx context.Context) error {
 	return nil
 }
 
+// Expire calls onExpire once after d, replacing any expiry set for the key
+// through any handle of this bucket. The timer runs in this process; it
+// does not expire the Redis data.
 func (doc *cacheDoc[T]) Expire(d time.Duration, onExpire func(model.CacheDoc)) error {
-	doc.Lock()
-	defer doc.Unlock()
-
-	// Stop existing timer if any
-	if doc.expirer != nil {
-		doc.expirer.Stop()
-	}
-
-	doc.expirer = time.AfterFunc(d, func() {
+	doc.bucket.timers.Set(doc.key, d, func() {
 		if onExpire != nil {
 			onExpire(doc)
 		}
-		doc.Lock()
-		doc.expirer = nil
-		doc.Unlock()
 	})
-
 	return nil
 }
 
+// CancelExpire cancels the key's expiry, whichever handle set it.
 func (doc *cacheDoc[T]) CancelExpire() error {
-	doc.Lock()
-	defer doc.Unlock()
-
-	if doc.expirer != nil {
-		doc.expirer.Stop()
-		doc.expirer = nil
-	}
-
+	doc.bucket.timers.Cancel(doc.key)
 	return nil
 }

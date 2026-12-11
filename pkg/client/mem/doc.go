@@ -11,12 +11,11 @@ import (
 
 type cacheDoc[T any] struct {
 	sync.RWMutex
-	bucket  *bucket[T]
-	labels  map[string]bool
-	key     string
-	val     any
-	ts      time.Time
-	expirer *time.Timer
+	bucket *bucket[T]
+	labels map[string]bool
+	key    string
+	val    any
+	ts     time.Time
 }
 
 func NewCacheDoc[T any](bucket *bucket[T], key string, val *T) *cacheDoc[T] {
@@ -201,12 +200,6 @@ func (doc *cacheDoc[T]) Delete(ctx context.Context) error {
 
 	doc.Lock()
 
-	// Stop expiration timer
-	if doc.expirer != nil {
-		doc.expirer.Stop()
-		doc.expirer = nil
-	}
-
 	if doc.bucket == nil {
 		doc.Unlock()
 		return fmt.Errorf("document already deleted")
@@ -222,58 +215,49 @@ func (doc *cacheDoc[T]) Delete(ctx context.Context) error {
 	doc.bucket = nil // Mark as deleted BEFORE unlock
 	doc.Unlock()
 
-	// Clean up in bucket (has its own locks)
+	// Clean up in bucket (has its own locks); Remove also cancels the
+	// key's expiry timer.
 	if len(labels) > 0 {
 		bucket.removeLabels(doc.key, labels)
 	}
 	return bucket.Remove(ctx, []string{doc.key})
 }
 
-// markDeleted detaches the doc from its bucket and stops its expiry timer.
-// The caller must not hold doc's lock.
+// markDeleted detaches the doc from its bucket. The caller must not hold
+// doc's lock, and cancels the key's expiry timer afterwards.
 func (doc *cacheDoc[T]) markDeleted() {
 	doc.Lock()
 	defer doc.Unlock()
 	doc.bucket = nil
-	if doc.expirer != nil {
-		doc.expirer.Stop()
-		doc.expirer = nil
-	}
 }
 
+// Expire calls onExpire once after d, replacing any expiry set for the key.
+// The timer belongs to the key: removing the key cancels it.
 func (doc *cacheDoc[T]) Expire(d time.Duration, onExpire func(model.CacheDoc)) error {
+	// Hold the doc lock while registering, so a concurrent Remove either
+	// sees the timer (and cancels it) or has already detached the doc.
 	doc.Lock()
 	defer doc.Unlock()
 
 	if doc.bucket == nil {
 		return fmt.Errorf("cannot set expiration on deleted document")
 	}
-
-	// Stop existing timer if any
-	if doc.expirer != nil {
-		doc.expirer.Stop()
-	}
-
-	doc.expirer = time.AfterFunc(d, func() {
+	doc.bucket.timers.Set(doc.key, d, func() {
 		if onExpire != nil {
 			onExpire(doc)
 		}
-		doc.Lock()
-		doc.expirer = nil
-		doc.Unlock()
 	})
-
 	return nil
 }
 
+// CancelExpire cancels the key's expiry, if any.
 func (doc *cacheDoc[T]) CancelExpire() error {
-	doc.Lock()
-	defer doc.Unlock()
+	doc.RLock()
+	bucket := doc.bucket
+	doc.RUnlock()
 
-	if doc.expirer != nil {
-		doc.expirer.Stop()
-		doc.expirer = nil
+	if bucket != nil {
+		bucket.timers.Cancel(doc.key)
 	}
-
 	return nil
 }

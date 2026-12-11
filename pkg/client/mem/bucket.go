@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/leonkaihao/cache/v3/internal/expiry"
 	"github.com/leonkaihao/cache/v3/pkg/model"
 )
 
@@ -16,6 +17,7 @@ type bucket[T any] struct {
 	cli    *client
 	docs   map[string]model.CacheDoc  // keys
 	labels map[string]map[string]bool // label: docKeys
+	timers expiry.Timers              // expiry per key
 }
 
 func NewBucket[T any](cli model.CacheClient, name string) (model.CacheBucket, error) {
@@ -262,12 +264,13 @@ func (bkt *bucket[T]) Clear(ctx context.Context) error {
 	bkt.labels = make(map[string]map[string]bool)
 	bkt.Unlock()
 
-	// Mark docs deleted and stop their timers outside the bucket lock.
+	// Mark docs deleted outside the bucket lock, then stop all timers.
 	for _, doc := range oldDocs {
 		if cdoc, ok := doc.(*cacheDoc[T]); ok {
 			cdoc.markDeleted()
 		}
 	}
+	bkt.timers.CancelAll()
 
 	return nil
 }
@@ -327,11 +330,12 @@ func (bkt *bucket[T]) Remove(ctx context.Context, keys []string) error {
 		delete(bkt.docs, key)
 
 		// Mark the doc deleted so handles the caller still holds fail
-		// instead of silently operating on a detached doc, and stop its
+		// instead of silently operating on a detached doc, then stop its
 		// expiry timer.
 		if cdoc, ok := doc.(*cacheDoc[T]); ok {
 			cdoc.markDeleted()
 		}
+		bkt.timers.Cancel(key)
 	}
 
 	return nil

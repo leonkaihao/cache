@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read its value and add labels, which put the removed key back into the label index; `Keys` then
   returned it, and an AND label filter panicked with a nil-pointer dereference. Removed docs are now
   marked deleted (operations fail, as after `Delete`) and their expiry timers are stopped.
+- **Doc expiry (mem, redis)**: an expiry belongs to the key, not to the doc handle. In redis each
+  `Doc(key)` handle had its own timer, so `CancelExpire` or `Delete`/`Remove` through another handle
+  did not stop it and the callback still fired. In mem a replaced timer that was already firing could
+  clear the new one. `Expire` now replaces any expiry set for the key, `CancelExpire`, `Remove`,
+  `Delete` and `Clear` cancel it, and a cancelled or replaced callback never runs.
 - **Module path** is now `github.com/leonkaihao/cache/v3`. `go.mod` still declared `/v2` while the
   release was tagged v3.0.0, so Go modules rejected that tag and v3 could not be installed.
   Update imports from `github.com/leonkaihao/cache/v2/...` to `github.com/leonkaihao/cache/v3/...`.
