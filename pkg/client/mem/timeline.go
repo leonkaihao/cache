@@ -3,10 +3,12 @@ package mem
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
 	"github.com/huandu/skiplist"
+	"github.com/leonkaihao/cache/v2/pkg/client/internal/tlsnap"
 	"github.com/leonkaihao/cache/v2/pkg/model"
 )
 
@@ -52,19 +54,6 @@ func (ft *fieldTimeline) floor(ts int64) *skiplist.Element {
 // normalizeTimestamp truncates a time.Time to microsecond precision and returns microseconds since epoch.
 func normalizeTimestamp(ts time.Time) int64 {
 	return ts.Truncate(time.Microsecond).UnixMicro()
-}
-
-// shouldIncludeField checks if a field should be included based on QueryOptions.
-func shouldIncludeField(fieldName string, fieldsFilter []string) bool {
-	if len(fieldsFilter) == 0 {
-		return true // nil means all fields
-	}
-	for _, f := range fieldsFilter {
-		if f == fieldName {
-			return true
-		}
-	}
-	return false
 }
 
 // Name returns the timeline name.
@@ -144,6 +133,74 @@ func (t *memTimeline) Insert(ctx context.Context, key string, ts time.Time, data
 	return t.Append(ctx, key, ts, data, force)
 }
 
+// each calls fn for every field of td that a query with the given filter
+// reads. With a filter it looks the requested fields up directly instead of
+// scanning all of the key's fields.
+func (td *timelineData) each(filter []string, fn func(name string, ft *fieldTimeline)) {
+	if filter == nil {
+		for name, ft := range td.fields {
+			fn(name, ft)
+		}
+		return
+	}
+	for _, name := range filter {
+		if ft, ok := td.fields[name]; ok {
+			fn(name, ft)
+		}
+	}
+}
+
+// pointState builds a state map from at most one element per field, chosen
+// by pick; nil when no field has a point.
+func (td *timelineData) pointState(filter []string, pick func(ft *fieldTimeline) *skiplist.Element) map[string]*model.FieldTimeValue {
+	n := len(td.fields)
+	if filter != nil && len(filter) < n {
+		n = len(filter)
+	}
+	var state map[string]*model.FieldTimeValue
+	var vals []model.FieldTimeValue // one backing array for the key's values
+	td.each(filter, func(name string, ft *fieldTimeline) {
+		elem := pick(ft)
+		if elem == nil {
+			return
+		}
+		if state == nil {
+			state = make(map[string]*model.FieldTimeValue, n)
+			vals = make([]model.FieldTimeValue, 0, n)
+		}
+		vals = append(vals, model.FieldTimeValue{Time: time.UnixMicro(elem.Key().(int64)), Value: elem.Value.(string)})
+		state[name] = &vals[len(vals)-1]
+	})
+	return state
+}
+
+// snapshots returns the complete states at every update in [start, end] of
+// the selected fields. Each field costs one O(log n) seek plus a walk over
+// its in-range points; tlsnap.Build merges them in O(P log F).
+func (td *timelineData) snapshots(filter []string, start, end int64) []*model.TimeValue {
+	series := make([]tlsnap.Series, 0, len(td.fields))
+	td.each(filter, func(name string, ft *fieldTimeline) {
+		s := tlsnap.Series{Field: name}
+		elem := ft.points.Find(start)
+		prior := ft.points.Back()
+		if elem != nil {
+			prior = elem.Prev()
+		}
+		if prior != nil {
+			s.Prior, s.HasPrior = tlsnap.Point{TS: prior.Key().(int64), Value: prior.Value.(string)}, true
+		}
+		for ; elem != nil; elem = elem.Next() {
+			ts := elem.Key().(int64)
+			if ts > end {
+				break
+			}
+			s.Points = append(s.Points, tlsnap.Point{TS: ts, Value: elem.Value.(string)})
+		}
+		series = append(series, s)
+	})
+	return tlsnap.Build(series)
+}
+
 // GetAt returns the complete merged state at or before ts for each key.
 func (t *memTimeline) GetAt(ctx context.Context, keys []string, ts time.Time, opts model.QueryOptions) ([]map[string]*model.FieldTimeValue, error) {
 	select {
@@ -153,6 +210,7 @@ func (t *memTimeline) GetAt(ctx context.Context, keys []string, ts time.Time, op
 	}
 
 	tsMicros := normalizeTimestamp(ts)
+	filter := tlsnap.Fields(opts.Fields)
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
@@ -161,43 +219,12 @@ func (t *memTimeline) GetAt(ctx context.Context, keys []string, ts time.Time, op
 	}
 
 	results := make([]map[string]*model.FieldTimeValue, len(keys))
-	be := model.NewBatchError(len(keys))
-
 	for i, key := range keys {
-		td, ok := t.data[key]
-		if !ok {
-			results[i] = nil
-			continue
-		}
-
-		result := make(map[string]*model.FieldTimeValue)
-		for fieldName, ft := range td.fields {
-			if !shouldIncludeField(fieldName, opts.Fields) {
-				continue
-			}
-
-			// Find the latest value at or before ts
-			elem := ft.floor(tsMicros)
-
-			if elem != nil {
-				elemTs := elem.Key().(int64)
-				if elemTs <= tsMicros {
-					result[fieldName] = &model.FieldTimeValue{
-						Time:  time.UnixMicro(elemTs),
-						Value: elem.Value.(string),
-					}
-				}
-			}
-		}
-
-		if len(result) == 0 {
-			results[i] = nil
-		} else {
-			results[i] = result
+		if td, ok := t.data[key]; ok {
+			results[i] = td.pointState(filter, func(ft *fieldTimeline) *skiplist.Element { return ft.floor(tsMicros) })
 		}
 	}
-
-	return results, be.OrNil()
+	return results, nil
 }
 
 // GetRange returns all complete states in [start, end] for each key.
@@ -210,6 +237,7 @@ func (t *memTimeline) GetRange(ctx context.Context, keys []string, start, end ti
 
 	startMicros := normalizeTimestamp(start)
 	endMicros := normalizeTimestamp(end)
+	filter := tlsnap.Fields(opts.Fields)
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
@@ -218,86 +246,12 @@ func (t *memTimeline) GetRange(ctx context.Context, keys []string, start, end ti
 	}
 
 	results := make([][]*model.TimeValue, len(keys))
-	be := model.NewBatchError(len(keys))
-
 	for i, key := range keys {
-		td, ok := t.data[key]
-		if !ok {
-			results[i] = nil
-			continue
+		if td, ok := t.data[key]; ok {
+			results[i] = td.snapshots(filter, startMicros, endMicros)
 		}
-
-		// Collect all unique timestamps where any specified field has an update in the range
-		timestampsMap := make(map[int64]bool)
-		for fieldName, ft := range td.fields {
-			if !shouldIncludeField(fieldName, opts.Fields) {
-				continue
-			}
-
-			elem := ft.points.Front()
-			for elem != nil {
-				elemTs := elem.Key().(int64)
-				if elemTs > endMicros {
-					break
-				}
-				if elemTs >= startMicros {
-					timestampsMap[elemTs] = true
-				}
-				elem = elem.Next()
-			}
-		}
-
-		// Sort timestamps
-		timestamps := make([]int64, 0, len(timestampsMap))
-		for ts := range timestampsMap {
-			timestamps = append(timestamps, ts)
-		}
-		// Simple bubble sort for small slices
-		for i := 0; i < len(timestamps)-1; i++ {
-			for j := i + 1; j < len(timestamps); j++ {
-				if timestamps[i] > timestamps[j] {
-					timestamps[i], timestamps[j] = timestamps[j], timestamps[i]
-				}
-			}
-		}
-
-		// Build TimeValue for each timestamp
-		var tvs []*model.TimeValue
-		for _, ts := range timestamps {
-			value := make(map[string]*model.FieldTimeValue)
-
-			// For each field, get the value at or before this timestamp
-			for fieldName, ft := range td.fields {
-				if !shouldIncludeField(fieldName, opts.Fields) {
-					continue
-				}
-
-				// Find the latest value at or before ts
-				elem := ft.floor(ts)
-
-				if elem != nil {
-					elemTs := elem.Key().(int64)
-					if elemTs <= ts {
-						value[fieldName] = &model.FieldTimeValue{
-							Time:  time.UnixMicro(elemTs),
-							Value: elem.Value.(string),
-						}
-					}
-				}
-			}
-
-			if len(value) > 0 {
-				tvs = append(tvs, &model.TimeValue{
-					Time:  time.UnixMicro(ts),
-					Value: value,
-				})
-			}
-		}
-
-		results[i] = tvs
 	}
-
-	return results, be.OrNil()
+	return results, nil
 }
 
 // GetLatest returns the complete merged state at the most recent timestamp for each key.
@@ -308,6 +262,7 @@ func (t *memTimeline) GetLatest(ctx context.Context, keys []string, opts model.Q
 	default:
 	}
 
+	filter := tlsnap.Fields(opts.Fields)
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
@@ -316,40 +271,12 @@ func (t *memTimeline) GetLatest(ctx context.Context, keys []string, opts model.Q
 	}
 
 	results := make([]map[string]*model.FieldTimeValue, len(keys))
-	be := model.NewBatchError(len(keys))
-
 	for i, key := range keys {
-		td, ok := t.data[key]
-		if !ok {
-			results[i] = nil
-			continue
-		}
-
-		result := make(map[string]*model.FieldTimeValue)
-		for fieldName, ft := range td.fields {
-			if !shouldIncludeField(fieldName, opts.Fields) {
-				continue
-			}
-
-			// Get the last (most recent) element from the skiplist
-			elem := ft.points.Back()
-			if elem != nil {
-				elemTs := elem.Key().(int64)
-				result[fieldName] = &model.FieldTimeValue{
-					Time:  time.UnixMicro(elemTs),
-					Value: elem.Value.(string),
-				}
-			}
-		}
-
-		if len(result) == 0 {
-			results[i] = nil
-		} else {
-			results[i] = result
+		if td, ok := t.data[key]; ok {
+			results[i] = td.pointState(filter, func(ft *fieldTimeline) *skiplist.Element { return ft.points.Back() })
 		}
 	}
-
-	return results, be.OrNil()
+	return results, nil
 }
 
 // Timeline returns field-grouped time series for the key.
@@ -364,6 +291,7 @@ func (t *memTimeline) Timeline(ctx context.Context, key string, opts model.Query
 		return nil, fmt.Errorf("key cannot be empty")
 	}
 
+	filter := tlsnap.Fields(opts.Fields)
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
@@ -377,24 +305,22 @@ func (t *memTimeline) Timeline(ctx context.Context, key string, opts model.Query
 	}
 
 	result := make(map[string][]*model.FieldTimeValue)
-	for fieldName, ft := range td.fields {
-		if !shouldIncludeField(fieldName, opts.Fields) {
-			continue
+	td.each(filter, func(name string, ft *fieldTimeline) {
+		n := ft.points.Len()
+		if n == 0 {
+			return
 		}
-
-		var series []*model.FieldTimeValue
-		elem := ft.points.Front()
-		for elem != nil {
-			elemTs := elem.Key().(int64)
-			series = append(series, &model.FieldTimeValue{
-				Time:  time.UnixMicro(elemTs),
-				Value: elem.Value.(string),
-			})
-			elem = elem.Next()
+		// One backing array per field instead of one allocation per point.
+		points := make([]model.FieldTimeValue, n)
+		series := make([]*model.FieldTimeValue, n)
+		i := 0
+		for elem := ft.points.Front(); elem != nil; elem = elem.Next() {
+			points[i] = model.FieldTimeValue{Time: time.UnixMicro(elem.Key().(int64)), Value: elem.Value.(string)}
+			series[i] = &points[i]
+			i++
 		}
-		result[fieldName] = series
-	}
-
+		result[name] = series
+	})
 	return result, nil
 }
 
@@ -411,6 +337,7 @@ func (t *memTimeline) GetAffectedRange(ctx context.Context, key string, inserted
 	}
 
 	insertedMicros := normalizeTimestamp(insertedAt)
+	filter := tlsnap.Fields(opts.Fields)
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
@@ -422,72 +349,7 @@ func (t *memTimeline) GetAffectedRange(ctx context.Context, key string, inserted
 	if !ok {
 		return nil, fmt.Errorf("key '%s' not found in timeline '%s'", key, t.name)
 	}
-
-	// Collect all unique timestamps >= insertedAt where any specified field has an update
-	timestampsMap := make(map[int64]bool)
-	for fieldName, ft := range td.fields {
-		if !shouldIncludeField(fieldName, opts.Fields) {
-			continue
-		}
-
-		elem := ft.points.Front()
-		for elem != nil {
-			elemTs := elem.Key().(int64)
-			if elemTs >= insertedMicros {
-				timestampsMap[elemTs] = true
-			}
-			elem = elem.Next()
-		}
-	}
-
-	// Sort timestamps
-	timestamps := make([]int64, 0, len(timestampsMap))
-	for ts := range timestampsMap {
-		timestamps = append(timestamps, ts)
-	}
-	// Simple bubble sort for small slices
-	for i := 0; i < len(timestamps)-1; i++ {
-		for j := i + 1; j < len(timestamps); j++ {
-			if timestamps[i] > timestamps[j] {
-				timestamps[i], timestamps[j] = timestamps[j], timestamps[i]
-			}
-		}
-	}
-
-	// Build TimeValue for each timestamp
-	var result []*model.TimeValue
-	for _, ts := range timestamps {
-		value := make(map[string]*model.FieldTimeValue)
-
-		// For each field, get the value at or before this timestamp
-		for fieldName, ft := range td.fields {
-			if !shouldIncludeField(fieldName, opts.Fields) {
-				continue
-			}
-
-			// Find the latest value at or before ts
-			elem := ft.floor(ts)
-
-			if elem != nil {
-				elemTs := elem.Key().(int64)
-				if elemTs <= ts {
-					value[fieldName] = &model.FieldTimeValue{
-						Time:  time.UnixMicro(elemTs),
-						Value: elem.Value.(string),
-					}
-				}
-			}
-		}
-
-		if len(value) > 0 {
-			result = append(result, &model.TimeValue{
-				Time:  time.UnixMicro(ts),
-				Value: value,
-			})
-		}
-	}
-
-	return result, nil
+	return td.snapshots(filter, insertedMicros, math.MaxInt64), nil
 }
 
 // Keys returns all logical keys, optionally filtered by labels and update time.
