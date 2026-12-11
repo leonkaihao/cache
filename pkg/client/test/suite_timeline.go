@@ -39,6 +39,10 @@ func (suite *TimelineTestSuite) RunAllTests(t *testing.T) {
 	t.Run("GetRangeSparseFields", suite.TestGetRangeSparseFields)
 	t.Run("GetAffectedRangeSparseFields", suite.TestGetAffectedRangeSparseFields)
 	t.Run("AppendConflictIsAtomic", suite.TestAppendConflictIsAtomic)
+	t.Run("ForceOverwriteReplacesValue", suite.TestForceOverwriteReplacesValue)
+	t.Run("ForceOverwriteWithRetention", suite.TestForceOverwriteWithRetention)
+	t.Run("OutOfOrderInsertKeepsLatestTs", suite.TestOutOfOrderInsertKeepsLatestTs)
+	t.Run("MissingKey", suite.TestMissingKey)
 }
 
 func (suite *TimelineTestSuite) TestAppendAndGetAt(t *testing.T) {
@@ -610,4 +614,115 @@ func (suite *TimelineTestSuite) TestAppendConflictIsAtomic(t *testing.T) {
 	assert.Len(t, tline, 1, "rejected write must not leave partial fields: %v", tline)
 	require.Len(t, tline["a"], 1)
 	assert.Equal(t, "1", tline["a"][0].Value)
+}
+
+// TestForceOverwriteReplacesValue checks that force replaces the value at a
+// timestamp instead of storing a second value next to it.
+func (suite *TimelineTestSuite) TestForceOverwriteReplacesValue(t *testing.T) {
+	tl := suite.CreateTimeline("test_force_overwrite")
+	defer suite.Cleanup()
+	ctx := context.Background()
+	ts := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	// "z" sorts after "a": the replacement must win regardless of ordering.
+	require.NoError(t, tl.Append(ctx, "key1", ts, map[string]string{"f": "z"}, false))
+	require.NoError(t, tl.Append(ctx, "key1", ts, map[string]string{"f": "a"}, true))
+
+	tline, err := tl.Timeline(ctx, "key1", model.QueryOptions{})
+	require.NoError(t, err)
+	require.Len(t, tline["f"], 1, "force must replace, not add: %v", tline["f"])
+	assert.Equal(t, "a", tline["f"][0].Value)
+
+	at, err := tl.GetAt(ctx, []string{"key1"}, ts, model.QueryOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, at[0])
+	assert.Equal(t, "a", at[0]["f"].Value)
+
+	latest, err := tl.GetLatest(ctx, []string{"key1"}, model.QueryOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, latest[0])
+	assert.Equal(t, "a", latest[0]["f"].Value)
+
+	// After a force overwrite, a non-force write of the replaced value conflicts.
+	assert.Error(t, tl.Append(ctx, "key1", ts, map[string]string{"f": "z"}, false))
+}
+
+// TestForceOverwriteWithRetention checks that overwriting a point does not
+// count as an extra point for MaxCount retention.
+func (suite *TimelineTestSuite) TestForceOverwriteWithRetention(t *testing.T) {
+	tl := suite.CreateTimeline("test_force_retention")
+	defer suite.Cleanup()
+	ctx := context.Background()
+	tl.WithOptions(model.TimelineOptions{Retention: model.RetentionPolicy{MaxCount: 2}})
+	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	require.NoError(t, tl.Append(ctx, "key1", base, map[string]string{"f": "0"}, false))
+	require.NoError(t, tl.Append(ctx, "key1", base.Add(time.Second), map[string]string{"f": "1"}, false))
+	require.NoError(t, tl.Append(ctx, "key1", base.Add(time.Second), map[string]string{"f": "1b"}, true))
+
+	tline, err := tl.Timeline(ctx, "key1", model.QueryOptions{})
+	require.NoError(t, err)
+	require.Len(t, tline["f"], 2)
+	assert.Equal(t, "0", tline["f"][0].Value)
+	assert.Equal(t, "1b", tline["f"][1].Value)
+}
+
+// TestOutOfOrderInsertKeepsLatestTs checks that inserting history does not
+// move a key's latest update time backwards (used by Keys AfterTs).
+func (suite *TimelineTestSuite) TestOutOfOrderInsertKeepsLatestTs(t *testing.T) {
+	tl := suite.CreateTimeline("test_ooo_latest_ts")
+	defer suite.Cleanup()
+	ctx := context.Background()
+	t1 := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Minute)
+
+	require.NoError(t, tl.Append(ctx, "key1", t2, map[string]string{"f": "new"}, false))
+	require.NoError(t, tl.Insert(ctx, "key1", t1, map[string]string{"f": "old"}, false))
+
+	keys, err := tl.Keys(ctx, model.FilterOptions{AfterTs: &t1})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"key1"}, keys)
+}
+
+// TestMissingKey pins down behaviour for keys that were never written.
+func (suite *TimelineTestSuite) TestMissingKey(t *testing.T) {
+	tl := suite.CreateTimeline("test_missing_key")
+	defer suite.Cleanup()
+	ctx := context.Background()
+	ts := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	require.NoError(t, tl.Append(ctx, "present", ts, map[string]string{"f": "v"}, false))
+
+	keys := []string{"missing", "present"}
+	at, err := tl.GetAt(ctx, keys, ts, model.QueryOptions{})
+	require.NoError(t, err)
+	assert.Nil(t, at[0])
+	assert.NotNil(t, at[1])
+
+	latest, err := tl.GetLatest(ctx, keys, model.QueryOptions{})
+	require.NoError(t, err)
+	assert.Nil(t, latest[0])
+	assert.NotNil(t, latest[1])
+
+	rng, err := tl.GetRange(ctx, keys, ts, ts, model.QueryOptions{})
+	require.NoError(t, err)
+	assert.Nil(t, rng[0])
+	assert.Len(t, rng[1], 1)
+
+	_, err = tl.Timeline(ctx, "missing", model.QueryOptions{})
+	assert.Error(t, err)
+	_, err = tl.GetAffectedRange(ctx, "missing", ts, model.QueryOptions{})
+	assert.Error(t, err)
+
+	// Unknown field filter: key exists but has nothing to report.
+	at, err = tl.GetAt(ctx, []string{"present"}, ts, model.QueryOptions{Fields: []string{"nope"}})
+	require.NoError(t, err)
+	assert.Nil(t, at[0])
+
+	// After Remove the key behaves as missing.
+	require.NoError(t, tl.Remove(ctx, []string{"present"}))
+	_, err = tl.Timeline(ctx, "present", model.QueryOptions{})
+	assert.Error(t, err)
+	latest, err = tl.GetLatest(ctx, []string{"present"}, model.QueryOptions{})
+	require.NoError(t, err)
+	assert.Nil(t, latest[0])
 }
