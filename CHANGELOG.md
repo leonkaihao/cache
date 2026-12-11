@@ -5,6 +5,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Timeline (mem)**: `GetAt`, `GetRange` and `GetAffectedRange` omitted a field whenever the query
+  time fell between two of its points. Range snapshots now carry every field's latest value.
+- **Timeline (mem)**: a rejected non-force `Append` no longer leaves earlier fields written.
+- **Timeline (redis)**: force-overwriting a value at an existing timestamp replaced it instead of
+  storing a second value next to it, which made reads pick a value by sort order and skewed `MaxCount`.
+- **Timeline (redis)**: `Insert` at an older timestamp no longer moves the key's latest update time
+  backwards, so `Keys(AfterTs)` matches the memory backend.
+- **Timeline (redis)**: `Remove` treated key names as glob patterns: removing `k*` deleted `k1`'s data.
+- **Timeline (redis)**: `Timeline` and `GetAffectedRange` return "key not found" for unknown keys, as
+  the memory backend does.
+- **Timeline (redis)**: read errors were discarded and looked like missing data. Batch reads now return
+  `*model.BatchError` with per-key errors; other keys keep their results.
+- **Timeline (redis)**: concurrent non-force writes to the same timestamp could both succeed.
+
+### Changed
+- **Timeline**: retention trims a field when that field is written; writes to other fields leave it
+  unchanged. A policy set with `WithOptions` applies to each field at its next write.
+- **Timeline**: `TimeValue` snapshots in one `GetRange`/`GetAffectedRange` result may share
+  `*FieldTimeValue` pointers for unchanged fields; treat results as read-only.
+- **Timeline (redis)**: requires Redis 6.2+ (Lua scripting, `ZADD GT`). Storage layout is unchanged.
+
+### Performance
+- **Timeline (redis)**: `GetRange` and `GetAffectedRange` take 2 round trips regardless of key and
+  snapshot count (were 1 + K*(1+T)); `GetAt`/`GetLatest` take 2 for any number of keys (1 with a
+  field filter); `Append` is one round trip including retention; `Remove` takes 2 for any number of
+  keys and no longer scans the keyspace. GetRange over 1000 points: 104 ms -> 0.9 ms; Append with
+  retention: 3.9 ms -> 0.27 ms; Remove of 10 keys: 9.8 ms -> 0.4 ms (local Redis 7).
+- **Timeline (mem)**: range queries use a k-way merge instead of per-timestamp lookups and a bubble
+  sort: GetRange over 1000 points 1.5 ms -> 0.31 ms. Field filters are looked up directly.
+
+### Tests
+- The shared `TimelineTestSuite` now runs on both backends, with regression tests for the above.
+- New shared `TimelineBenchSuite` with identical workloads for both backends.
+- All Redis tests honour `REDIS_ADDR`.
+
 ## [2.1.0]
 
 ### Added
