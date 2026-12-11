@@ -25,6 +25,9 @@ func NewBucket[T any](cli model.CacheClient, name string) (model.CacheBucket, er
 	if !ok {
 		return nil, fmt.Errorf("expected *mem.client, got %T", cli)
 	}
+	if err := model.ValidateName(name); err != nil {
+		return nil, err
+	}
 	return &bucket[T]{
 		name:   name,
 		cli:    scli,

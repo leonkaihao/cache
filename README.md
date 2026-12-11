@@ -253,6 +253,13 @@ type CacheClient interface {
 }
 ```
 
+**Names and keys.** `/` is the separator in the Redis storage layout, so bucket, collection and
+timeline names, and timeline keys, must not contain it; use `:` for hierarchy (`device:west`).
+`NewBucket` returns an error wrapping `model.ErrInvalidName`. `Collection(name)` and
+`Timeline(name)` cannot return an error, so for an invalid name they return an object, not
+registered with the client, whose methods all return that error. Timeline methods return
+`model.ErrInvalidKey` for an empty key or one containing `/`. Both backends apply the same rules.
+
 ### CacheBucket
 
 Type-safe storage for cached objects (all methods accept context and return errors):

@@ -20,6 +20,9 @@ func TestRedisSuite(t *testing.T) {
 		ClientFactory: func() model.CacheClient {
 			return NewClient(getRedisAddr(), "admin", 1)
 		},
+		NamedBucketFactory: func(cli model.CacheClient, name string) (model.CacheBucket, error) {
+			return NewBucket[test.TestData](cli, name, coding.NewJsonCoder())
+		},
 	}
 	suite.RunAll(t)
 }

@@ -2,6 +2,7 @@ package test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -28,6 +29,8 @@ type TestSuite struct {
 	Name          string
 	BucketFactory BucketFactory
 	ClientFactory ClientFactory
+	// NamedBucketFactory creates a bucket with the given name on cli.
+	NamedBucketFactory func(cli model.CacheClient, name string) (model.CacheBucket, error)
 }
 
 // RunAll runs all tests in the suite
@@ -48,6 +51,7 @@ func (s *TestSuite) RunAll(t *testing.T) {
 	t.Run(s.Name+"/ExpiryBelongsToKey", s.TestExpiryBelongsToKey)
 	t.Run(s.Name+"/Scan", s.TestScan)
 	t.Run(s.Name+"/CollectionEmptyArgs", s.TestCollectionEmptyArgs)
+	t.Run(s.Name+"/InvalidNames", s.TestInvalidNames)
 }
 
 // TestBasicCRUD tests basic create, read, update, delete operations
@@ -673,4 +677,46 @@ func (s *TestSuite) TestCollectionEmptyArgs(t *testing.T) {
 	mm, err := clt.MembersMap(ctx, "k")
 	require.NoError(t, err)
 	assert.True(t, mm.Exists("m"))
+}
+
+// TestInvalidNames checks that names containing '/' are rejected everywhere:
+// NewBucket returns model.ErrInvalidName, and Collection / Timeline return
+// objects whose methods all fail with it and that the client does not list.
+func (s *TestSuite) TestInvalidNames(t *testing.T) {
+	ctx := context.Background()
+	cli := s.ClientFactory()
+	isInvalid := func(err error) bool { return errors.Is(err, model.ErrInvalidName) }
+
+	_, err := s.NamedBucketFactory(cli, "a/b")
+	assert.True(t, isInvalid(err), "NewBucket(\"a/b\"): %v", err)
+	bkt, err := s.NamedBucketFactory(cli, "test:names:ok")
+	require.NoError(t, err, "':' is allowed")
+	defer func() { _ = bkt.Delete(ctx) }()
+
+	clt := cli.Collection("a/b")
+	assert.Equal(t, "a/b", clt.Name())
+	assert.True(t, isInvalid(clt.Add(ctx, "k", []string{"m"})))
+	_, err = clt.Keys(ctx)
+	assert.True(t, isInvalid(err))
+	_, err = clt.MembersMaps(ctx, []string{"k"})
+	assert.True(t, isInvalid(err))
+	assert.True(t, isInvalid(clt.ClearAll(ctx)))
+	for _, c := range cli.Collections() {
+		assert.NotEqual(t, "a/b", c.Name(), "invalid collection must not be registered")
+	}
+
+	tl := cli.Timeline("a/b")
+	assert.Equal(t, "a/b", tl.Name())
+	assert.True(t, isInvalid(tl.Append(ctx, "k", time.Now(), map[string]string{"f": "v"}, false)))
+	_, err = tl.GetLatest(ctx, []string{"k"}, model.QueryOptions{})
+	assert.True(t, isInvalid(err))
+	assert.Same(t, tl, tl.WithOptions(model.TimelineOptions{}))
+	assert.True(t, isInvalid(tl.Clear(ctx)))
+	for _, x := range cli.Timelines() {
+		assert.NotEqual(t, "a/b", x.Name(), "invalid timeline must not be registered")
+	}
+
+	okClt := cli.Collection("test:names:ok")
+	defer func() { _ = okClt.Delete(ctx) }()
+	assert.NoError(t, okClt.Add(ctx, "k", []string{"m"}), "':' is allowed")
 }
