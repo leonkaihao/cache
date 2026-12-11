@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/leonkaihao/cache/v2/pkg/model"
+	"github.com/leonkaihao/cache/v3/pkg/model"
 )
 
 // BenchmarkRedisTimeline_Append measures write performance

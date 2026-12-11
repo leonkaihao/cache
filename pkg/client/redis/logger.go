@@ -1,8 +1,8 @@
 package redis
 
 import (
-	"github.com/leonkaihao/cache/v2/pkg/logger"
-	"github.com/leonkaihao/cache/v2/pkg/model"
+	"github.com/leonkaihao/cache/v3/pkg/logger"
+	"github.com/leonkaihao/cache/v3/pkg/model"
 )
 
 // Logger is the package-level logger for redis cache operations.

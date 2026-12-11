@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/leonkaihao/cache/v2/pkg/coding"
-	"github.com/leonkaihao/cache/v2/pkg/consts"
-	"github.com/leonkaihao/cache/v2/pkg/model"
+	"github.com/leonkaihao/cache/v3/pkg/coding"
+	"github.com/leonkaihao/cache/v3/pkg/consts"
+	"github.com/leonkaihao/cache/v3/pkg/model"
 	redis "github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

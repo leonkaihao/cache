@@ -6,7 +6,7 @@ package tlsnap
 import (
 	"time"
 
-	"github.com/leonkaihao/cache/v2/pkg/model"
+	"github.com/leonkaihao/cache/v3/pkg/model"
 )
 
 // Point is one stored update of a field: microseconds since epoch and value.

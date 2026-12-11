@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/huandu/skiplist"
-	"github.com/leonkaihao/cache/v2/internal/tlsnap"
-	"github.com/leonkaihao/cache/v2/pkg/model"
+	"github.com/leonkaihao/cache/v3/internal/tlsnap"
+	"github.com/leonkaihao/cache/v3/pkg/model"
 )
 
 // memTimeline implements the CacheTimeline interface using in-memory storage with field-level time series.
