@@ -139,9 +139,10 @@ func (bkt *bucket[T]) UpdateWithTs(ctx context.Context, key string, data any, ts
 // Keys returns all keys in the bucket, optionally filtered by labels.
 // Supports label-based filtering with OR within each slice and AND between slices.
 // Example:
-//   Keys(ctx, FilterOptions{}) - returns all keys
-//   Keys(ctx, FilterOptions{LabelFilter: {{"foo", "bar"}}}) - keys with label foo OR bar
-//   Keys(ctx, FilterOptions{LabelFilter: {{"foo"}, {"bar"}}}) - keys with label foo AND bar
+//
+//	Keys(ctx, FilterOptions{}) - returns all keys
+//	Keys(ctx, FilterOptions{LabelFilter: {{"foo", "bar"}}}) - keys with label foo OR bar
+//	Keys(ctx, FilterOptions{LabelFilter: {{"foo"}, {"bar"}}}) - keys with label foo AND bar
 func (bkt *bucket[T]) Keys(ctx context.Context, opt model.FilterOptions) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -175,8 +176,8 @@ func (bkt *bucket[T]) Keys(ctx context.Context, opt model.FilterOptions) ([]stri
 			}
 
 			for _, label := range labels {
-				if keys, ok := bkt.labels[label]; ok {
-					for k := range keys {
+				for k := range bkt.labels[label] {
+					if _, live := bkt.docs[k]; live {
 						result[k] = true
 					}
 				}
@@ -189,7 +190,11 @@ func (bkt *bucket[T]) Keys(ctx context.Context, opt model.FilterOptions) ([]stri
 			}
 
 			for key := range result {
-				doc := bkt.docs[key]
+				doc, live := bkt.docs[key]
+				if !live {
+					delete(result, key)
+					continue
+				}
 				docLabels, _ := doc.Labels(ctx) // Ignore error in filter
 				if !docLabels.CheckOr(labels) {
 					delete(result, key)
@@ -257,22 +262,25 @@ func (bkt *bucket[T]) Clear(ctx context.Context) error {
 	bkt.labels = make(map[string]map[string]bool)
 	bkt.Unlock()
 
-	// Stop all expiration timers outside the lock
+	// Mark docs deleted and stop their timers outside the bucket lock.
 	for _, doc := range oldDocs {
 		if cdoc, ok := doc.(*cacheDoc[T]); ok {
-			_ = cdoc.CancelExpire() // Stop timer
-			cdoc.Lock()
-			cdoc.bucket = nil // Mark as deleted
-			cdoc.Unlock()
+			cdoc.markDeleted()
 		}
 	}
 
 	return nil
 }
 
-func (bkt *bucket[T]) addLabels(key string, labels []string) {
+// addLabels indexes labels for doc, unless doc has been removed from the
+// bucket in the meantime (doc.AddLabels releases the doc lock before this).
+func (bkt *bucket[T]) addLabels(doc *cacheDoc[T], labels []string) {
 	bkt.Lock()
 	defer bkt.Unlock()
+	if cur, ok := bkt.docs[doc.key]; !ok || cur != model.CacheDoc(doc) {
+		return
+	}
+	key := doc.key
 	for _, label := range labels {
 		lmap, ok := bkt.labels[label]
 		if !ok {
@@ -317,6 +325,13 @@ func (bkt *bucket[T]) Remove(ctx context.Context, keys []string) error {
 		}
 
 		delete(bkt.docs, key)
+
+		// Mark the doc deleted so handles the caller still holds fail
+		// instead of silently operating on a detached doc, and stop its
+		// expiry timer.
+		if cdoc, ok := doc.(*cacheDoc[T]); ok {
+			cdoc.markDeleted()
+		}
 	}
 
 	return nil
