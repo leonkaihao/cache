@@ -2,6 +2,7 @@ package test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -34,6 +35,10 @@ func (suite *TimelineTestSuite) RunAllTests(t *testing.T) {
 	t.Run("KeysWithAfterTs", suite.TestKeysWithAfterTs)
 	t.Run("TimelineFieldGrouping", suite.TestTimelineFieldGrouping)
 	t.Run("ContextCancellation", suite.TestContextCancellation)
+	t.Run("GetAtBetweenPoints", suite.TestGetAtBetweenPoints)
+	t.Run("GetRangeSparseFields", suite.TestGetRangeSparseFields)
+	t.Run("GetAffectedRangeSparseFields", suite.TestGetAffectedRangeSparseFields)
+	t.Run("AppendConflictIsAtomic", suite.TestAppendConflictIsAtomic)
 }
 
 func (suite *TimelineTestSuite) TestAppendAndGetAt(t *testing.T) {
@@ -246,7 +251,7 @@ func (suite *TimelineTestSuite) TestFieldLevelRetention(t *testing.T) {
 	}})
 
 	base := time.Now()
-	
+
 	// t1: temp=20, voltage=12.5, status=on, location=A
 	_ = tl.Append(ctx, "key1", base, map[string]string{
 		"temp":     "20",
@@ -254,12 +259,12 @@ func (suite *TimelineTestSuite) TestFieldLevelRetention(t *testing.T) {
 		"status":   "on",
 		"location": "A",
 	}, false)
-	
+
 	// t2: only temp updates (high frequency)
 	_ = tl.Append(ctx, "key1", base.Add(time.Second), map[string]string{
 		"temp": "21",
 	}, false)
-	
+
 	// t3: only status updates
 	_ = tl.Append(ctx, "key1", base.Add(2*time.Second), map[string]string{
 		"status": "off",
@@ -274,7 +279,7 @@ func (suite *TimelineTestSuite) TestFieldLevelRetention(t *testing.T) {
 	latest, err := tl.GetLatest(ctx, []string{"key1"}, model.QueryOptions{})
 	require.NoError(t, err)
 	require.NotNil(t, latest[0])
-	
+
 	// All fields should be present
 	assert.Equal(t, "21", latest[0]["temp"].Value, "temp should have latest value")
 	assert.Equal(t, "12.5", latest[0]["voltage"].Value, "voltage should survive retention")
@@ -297,11 +302,11 @@ func (suite *TimelineTestSuite) TestPerFieldTimestamps(t *testing.T) {
 		"temp":    "20",
 		"voltage": "12.5",
 	}, false)
-	
+
 	_ = tl.Append(ctx, "key1", t2, map[string]string{
 		"temp": "21",
 	}, false)
-	
+
 	_ = tl.Append(ctx, "key1", t3, map[string]string{
 		"voltage": "12.3",
 	}, false)
@@ -310,11 +315,11 @@ func (suite *TimelineTestSuite) TestPerFieldTimestamps(t *testing.T) {
 	results, err := tl.GetAt(ctx, []string{"key1"}, t3, model.QueryOptions{})
 	require.NoError(t, err)
 	require.NotNil(t, results[0])
-	
+
 	// temp's timestamp should be t2 (last update)
 	assert.Equal(t, "21", results[0]["temp"].Value)
 	assert.Equal(t, t2, results[0]["temp"].Time)
-	
+
 	// voltage's timestamp should be t3 (last update)
 	assert.Equal(t, "12.3", results[0]["voltage"].Value)
 	assert.Equal(t, t3, results[0]["voltage"].Time)
@@ -408,11 +413,11 @@ func (suite *TimelineTestSuite) TestTimelineFieldGrouping(t *testing.T) {
 		"temp":    "20",
 		"voltage": "12.5",
 	}, false)
-	
+
 	_ = tl.Append(ctx, "key1", base.Add(time.Second), map[string]string{
 		"temp": "21",
 	}, false)
-	
+
 	_ = tl.Append(ctx, "key1", base.Add(2*time.Second), map[string]string{
 		"voltage": "12.3",
 		"temp":    "22",
@@ -421,19 +426,19 @@ func (suite *TimelineTestSuite) TestTimelineFieldGrouping(t *testing.T) {
 	// Query Timeline - should return per-field time series
 	timeline, err := tl.Timeline(ctx, "key1", model.QueryOptions{})
 	require.NoError(t, err)
-	
+
 	// Should have 2 fields
 	assert.Len(t, timeline, 2)
 	assert.Contains(t, timeline, "temp")
 	assert.Contains(t, timeline, "voltage")
-	
+
 	// temp has 3 updates
 	assert.Len(t, timeline["temp"], 3)
 	assert.Equal(t, "20", timeline["temp"][0].Value)
 	assert.Equal(t, base, timeline["temp"][0].Time)
 	assert.Equal(t, "21", timeline["temp"][1].Value)
 	assert.Equal(t, "22", timeline["temp"][2].Value)
-	
+
 	// voltage has 2 updates
 	assert.Len(t, timeline["voltage"], 2)
 	assert.Equal(t, "12.5", timeline["voltage"][0].Value)
@@ -450,4 +455,159 @@ func (suite *TimelineTestSuite) TestContextCancellation(t *testing.T) {
 
 	err := tl.Append(ctx, "key1", time.Now(), map[string]string{"f": "v"}, false)
 	assert.Error(t, err)
+}
+
+// sparseFixture writes two fields that never update at the same timestamp:
+//
+//	f1: t0=a0         t2=a2
+//	f2:       t1=b1         t3=b3
+func (suite *TimelineTestSuite) sparseFixture(t *testing.T, tl model.CacheTimeline) [4]time.Time {
+	ctx := context.Background()
+	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	var ts [4]time.Time
+	for i := range ts {
+		ts[i] = base.Add(time.Duration(i) * time.Second)
+	}
+	require.NoError(t, tl.Append(ctx, "key1", ts[0], map[string]string{"f1": "a0"}, false))
+	require.NoError(t, tl.Append(ctx, "key1", ts[1], map[string]string{"f2": "b1"}, false))
+	require.NoError(t, tl.Append(ctx, "key1", ts[2], map[string]string{"f1": "a2"}, false))
+	require.NoError(t, tl.Append(ctx, "key1", ts[3], map[string]string{"f2": "b3"}, false))
+	return ts
+}
+
+// assertSnapshot checks that tv is the state at want, holding exactly fields
+// (name -> [value, source time]).
+func assertSnapshot(t *testing.T, tv *model.TimeValue, want time.Time, fields map[string]struct {
+	v  string
+	at time.Time
+}) {
+	t.Helper()
+	require.NotNil(t, tv)
+	assert.True(t, want.Equal(tv.Time), "snapshot time: want %v got %v", want, tv.Time)
+	require.Len(t, tv.Value, len(fields), "snapshot at %v: %v", want, tv.Value)
+	for name, f := range fields {
+		got := tv.Value[name]
+		require.NotNil(t, got, "field %s missing at %v", name, want)
+		assert.Equal(t, f.v, got.Value, "field %s at %v", name, want)
+		assert.True(t, f.at.Equal(got.Time), "field %s source time at %v: want %v got %v", name, want, f.at, got.Time)
+	}
+}
+
+type fv = struct {
+	v  string
+	at time.Time
+}
+
+// TestGetAtBetweenPoints queries timestamps that fall between stored points.
+func (suite *TimelineTestSuite) TestGetAtBetweenPoints(t *testing.T) {
+	tl := suite.CreateTimeline("test_get_at_between")
+	defer suite.Cleanup()
+	ctx := context.Background()
+	ts := suite.sparseFixture(t, tl)
+	half := 500 * time.Millisecond
+
+	res, err := tl.GetAt(ctx, []string{"key1"}, ts[0].Add(-half), model.QueryOptions{})
+	require.NoError(t, err)
+	assert.Nil(t, res[0], "no state before the first point")
+
+	res, err = tl.GetAt(ctx, []string{"key1"}, ts[0].Add(half), model.QueryOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, res[0])
+	assert.Len(t, res[0], 1)
+	assert.Equal(t, "a0", res[0]["f1"].Value)
+	assert.True(t, ts[0].Equal(res[0]["f1"].Time))
+
+	res, err = tl.GetAt(ctx, []string{"key1"}, ts[2].Add(half), model.QueryOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, res[0])
+	assert.Equal(t, "a2", res[0]["f1"].Value)
+	assert.Equal(t, "b1", res[0]["f2"].Value)
+	assert.True(t, ts[1].Equal(res[0]["f2"].Time))
+
+	res, err = tl.GetAt(ctx, []string{"key1"}, ts[3].Add(time.Hour), model.QueryOptions{Fields: []string{"f2"}})
+	require.NoError(t, err)
+	require.NotNil(t, res[0])
+	assert.Len(t, res[0], 1)
+	assert.Equal(t, "b3", res[0]["f2"].Value)
+}
+
+// TestGetRangeSparseFields checks that every snapshot carries the complete
+// state, including fields last updated before the snapshot or before start.
+func (suite *TimelineTestSuite) TestGetRangeSparseFields(t *testing.T) {
+	tl := suite.CreateTimeline("test_get_range_sparse")
+	defer suite.Cleanup()
+	ctx := context.Background()
+	ts := suite.sparseFixture(t, tl)
+
+	res, err := tl.GetRange(ctx, []string{"key1", "missing"}, ts[0], ts[3], model.QueryOptions{})
+	require.NoError(t, err)
+	require.Len(t, res, 2)
+	assert.Nil(t, res[1])
+	require.Len(t, res[0], 4)
+	assertSnapshot(t, res[0][0], ts[0], map[string]fv{"f1": {"a0", ts[0]}})
+	assertSnapshot(t, res[0][1], ts[1], map[string]fv{"f1": {"a0", ts[0]}, "f2": {"b1", ts[1]}})
+	assertSnapshot(t, res[0][2], ts[2], map[string]fv{"f1": {"a2", ts[2]}, "f2": {"b1", ts[1]}})
+	assertSnapshot(t, res[0][3], ts[3], map[string]fv{"f1": {"a2", ts[2]}, "f2": {"b3", ts[3]}})
+
+	// Range starting between points: f2's value comes from before start.
+	res, err = tl.GetRange(ctx, []string{"key1"}, ts[1].Add(time.Millisecond), ts[2], model.QueryOptions{})
+	require.NoError(t, err)
+	require.Len(t, res[0], 1)
+	assertSnapshot(t, res[0][0], ts[2], map[string]fv{"f1": {"a2", ts[2]}, "f2": {"b1", ts[1]}})
+
+	// Field filter: only f2's update points, only f2's values.
+	res, err = tl.GetRange(ctx, []string{"key1"}, ts[0], ts[3], model.QueryOptions{Fields: []string{"f2"}})
+	require.NoError(t, err)
+	require.Len(t, res[0], 2)
+	assertSnapshot(t, res[0][0], ts[1], map[string]fv{"f2": {"b1", ts[1]}})
+	assertSnapshot(t, res[0][1], ts[3], map[string]fv{"f2": {"b3", ts[3]}})
+
+	// Empty range.
+	res, err = tl.GetRange(ctx, []string{"key1"}, ts[3].Add(time.Second), ts[3].Add(time.Hour), model.QueryOptions{})
+	require.NoError(t, err)
+	assert.Nil(t, res[0])
+}
+
+// TestGetAffectedRangeSparseFields checks complete states from insertedAt on.
+func (suite *TimelineTestSuite) TestGetAffectedRangeSparseFields(t *testing.T) {
+	tl := suite.CreateTimeline("test_affected_sparse")
+	defer suite.Cleanup()
+	ctx := context.Background()
+	ts := suite.sparseFixture(t, tl)
+
+	res, err := tl.GetAffectedRange(ctx, "key1", ts[1], model.QueryOptions{})
+	require.NoError(t, err)
+	require.Len(t, res, 3)
+	assertSnapshot(t, res[0], ts[1], map[string]fv{"f1": {"a0", ts[0]}, "f2": {"b1", ts[1]}})
+	assertSnapshot(t, res[1], ts[2], map[string]fv{"f1": {"a2", ts[2]}, "f2": {"b1", ts[1]}})
+	assertSnapshot(t, res[2], ts[3], map[string]fv{"f1": {"a2", ts[2]}, "f2": {"b3", ts[3]}})
+
+	res, err = tl.GetAffectedRange(ctx, "key1", ts[2], model.QueryOptions{Fields: []string{"f1"}})
+	require.NoError(t, err)
+	require.Len(t, res, 1)
+	assertSnapshot(t, res[0], ts[2], map[string]fv{"f1": {"a2", ts[2]}})
+}
+
+// TestAppendConflictIsAtomic checks that a rejected non-force write leaves
+// no partial data behind, and that rewriting an identical value is allowed.
+func (suite *TimelineTestSuite) TestAppendConflictIsAtomic(t *testing.T) {
+	tl := suite.CreateTimeline("test_conflict_atomic")
+	defer suite.Cleanup()
+	ctx := context.Background()
+	ts := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	require.NoError(t, tl.Append(ctx, "key1", ts, map[string]string{"a": "1"}, false))
+	require.NoError(t, tl.Append(ctx, "key1", ts, map[string]string{"a": "1"}, false), "same value is not a conflict")
+
+	data := map[string]string{"a": "2"}
+	for i := 0; i < 16; i++ {
+		data[fmt.Sprintf("new%d", i)] = "x"
+	}
+	require.Error(t, tl.Append(ctx, "key1", ts, data, false))
+
+	tline, err := tl.Timeline(ctx, "key1", model.QueryOptions{})
+	require.NoError(t, err)
+	assert.Len(t, tline, 1, "rejected write must not leave partial fields: %v", tline)
+	require.Len(t, tline["a"], 1)
+	assert.Equal(t, "1", tline["a"][0].Value)
 }
