@@ -52,6 +52,7 @@ func (s *TestSuite) RunAll(t *testing.T) {
 	t.Run(s.Name+"/Scan", s.TestScan)
 	t.Run(s.Name+"/CollectionEmptyArgs", s.TestCollectionEmptyArgs)
 	t.Run(s.Name+"/InvalidNames", s.TestInvalidNames)
+	t.Run(s.Name+"/LabelFilterMatchesReference", s.TestLabelFilterMatchesReference)
 }
 
 // TestBasicCRUD tests basic create, read, update, delete operations

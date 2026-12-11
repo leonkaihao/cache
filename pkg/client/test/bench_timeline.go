@@ -60,6 +60,7 @@ func (s *TimelineBenchSuite) RunAll(b *testing.B) {
 	b.Run("GetRange_10Keys_200Points", s.benchGetRange(10, 200))
 	b.Run("GetAffectedRange_1000Points", s.benchGetAffectedRange(1000))
 	b.Run("Timeline_1000Points", s.benchTimeline(1000))
+	b.Run("KeysLabelFilter_10KKeys_10Match", s.benchKeysLabelFilter(10000, 10))
 }
 
 func (s *TimelineBenchSuite) benchAppend(fields int, retention model.RetentionPolicy) func(*testing.B) {
@@ -172,6 +173,38 @@ func (s *TimelineBenchSuite) benchTimeline(points int) func(*testing.B) {
 			res, err := tl.Timeline(ctx, "key0", model.QueryOptions{})
 			if err != nil || len(res) != benchFields {
 				b.Fatalf("Timeline: %v len=%d", err, len(res))
+			}
+		}
+	}
+}
+
+// benchKeysLabelFilter labels every key "common" and `match` of them also
+// "rare", then filters common AND rare: the typical selective query.
+func (s *TimelineBenchSuite) benchKeysLabelFilter(nKeys, match int) func(*testing.B) {
+	return func(b *testing.B) {
+		tl := s.CreateTimeline("bench_timeline_labels")
+		defer s.Cleanup()
+		ctx := context.Background()
+		for i := 0; i < nKeys; i++ {
+			key := fmt.Sprintf("key%d", i)
+			labels := []string{"common"}
+			if i < match {
+				labels = append(labels, "rare")
+			}
+			if err := tl.Append(ctx, key, benchBase, map[string]string{"f": "v"}, false); err != nil {
+				b.Fatalf("setup append: %v", err)
+			}
+			if err := tl.AddKeyLabels(ctx, key, labels); err != nil {
+				b.Fatalf("setup labels: %v", err)
+			}
+		}
+		filter := model.FilterOptions{LabelFilter: [][]string{{"common"}, {"rare"}}}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			keys, err := tl.Keys(ctx, filter)
+			if err != nil || len(keys) != match {
+				b.Fatalf("Keys: %v len=%d", err, len(keys))
 			}
 		}
 	}

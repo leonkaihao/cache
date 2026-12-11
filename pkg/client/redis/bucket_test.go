@@ -403,6 +403,38 @@ func BenchmarkFilter1000Label8(b *testing.B) {
 	b.StopTimer()
 }
 
+// BenchmarkFilter10000Selective filters common AND rare, where every doc is
+// labelled common and 10 are also rare: the typical selective query.
+func BenchmarkFilter10000Selective(b *testing.B) {
+	ctx := context.Background()
+	cli := NewClient(getRedisAddr(), "admin", 1)
+	bkt, _ := NewBucket[testData](cli, "TST", coding.NewJsonCoder())
+	cli.WithBucket(bkt)
+	defer bkt.Clear(ctx)
+	for i := 0; i < 10000; i++ {
+		labels := []string{"common"}
+		if i < 10 {
+			labels = append(labels, "rare")
+		}
+		doc, err := bkt.Update(ctx, fmt.Sprintf("%v", i), &testInt{i})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := doc.AddLabels(ctx, labels); err != nil {
+			b.Fatal(err)
+		}
+	}
+	filter := model.FilterOptions{LabelFilter: [][]string{{"common"}, {"rare"}}}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for n := 0; n < b.N; n++ {
+		results, err := bkt.Keys(ctx, filter)
+		if err != nil || len(results) != 10 {
+			b.Fatalf("Keys: %v len=%d", err, len(results))
+		}
+	}
+}
+
 func BenchmarkFetchValue(b *testing.B) {
 	ctx := context.Background()
 	cli := NewClient(getRedisAddr(), "admin", 1)

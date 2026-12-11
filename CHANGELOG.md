@@ -80,6 +80,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Timeline (redis)**: requires Redis 6.2+ (Lua scripting, `ZADD GT`). Storage layout is unchanged.
 
 ### Performance
+- **Label filters (redis)**: bucket and timeline `Keys(LabelFilter)` are evaluated inside Redis by a
+  Lua script in one round trip, instead of fetching every label set's members to the client. The
+  smallest filter step supplies the candidates (sized with `SCARD`); timeline `AfterTs` is applied in
+  the same script. Filtering 10 000 keys down to 10: 4.7 ms → 0.18 ms (bucket) and 5.1 ms → 0.18 ms
+  (timeline), 1.1 MB → 2 KB allocated. A single label: 0.55 → 0.40 ms. A filter that matches every
+  key across 8 labels is about 8% slower (3.4 → 3.7 ms) but allocates 95% less. Results are
+  unchanged. The interface is unchanged.
 - **Timeline (redis)**: `GetRange` and `GetAffectedRange` take 2 round trips regardless of key and
   snapshot count (were 1 + K*(1+T)); `GetAt`/`GetLatest` take 2 for any number of keys (1 with a
   field filter); `Append` is one round trip including retention; `Remove` takes 2 for any number of

@@ -617,67 +617,18 @@ func (t *redisTimeline) Keys(ctx context.Context, opt model.FilterOptions) ([]st
 			return nil, fmt.Errorf("failed to get keys: %w", err)
 		}
 	} else {
-		// Pipeline SMEMBERS for every label across all filter steps.
-		pipe := redisCli.Pipeline()
-		cmds := map[string]*redis.StringSliceCmd{}
-		for _, step := range labelFilters {
-			for _, label := range step {
-				labelKey := formatTimelineLabel(t.name, label)
-				if _, exists := cmds[labelKey]; !exists {
-					cmds[labelKey] = pipe.SMembers(ctx, labelKey)
-				}
-			}
+		// Label and time filters are evaluated together in Redis.
+		var after *int64
+		if opt.AfterTs != nil {
+			a := normalizeTimestamp(*opt.AfterTs)
+			after = &a
 		}
-		if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
-			return nil, fmt.Errorf("failed to get label members: %w", err)
+		result, err = filterKeysByLabels(ctx, redisCli, keysKey, formatTimelineGlobalTS(t.name),
+			func(label string) string { return formatTimelineLabel(t.name, label) }, labelFilters, after)
+		if err != nil {
+			return nil, fmt.Errorf("failed to filter keys by labels: %w", err)
 		}
-
-		// Build filterStepsNew: each step is a slice of key-sets (one per label).
-		filterStepsNew := make([][]map[string]bool, 0, len(labelFilters))
-		for _, step := range labelFilters {
-			keysets := make([]map[string]bool, 0, len(step))
-			for _, label := range step {
-				labelKey := formatTimelineLabel(t.name, label)
-				members, err := cmds[labelKey].Result()
-				if err != nil && err != redis.Nil {
-					return nil, fmt.Errorf("failed to get members for label %s: %w", label, err)
-				}
-				keysets = append(keysets, arrToMap(members))
-			}
-			filterStepsNew = append(filterStepsNew, keysets)
-		}
-
-		// Step 0: union of all label sets.
-		base := map[string]bool{}
-		for i, keysets := range filterStepsNew {
-			collection := map[string]bool{}
-			if len(keysets) == 0 {
-				// Empty step — get all keys.
-				all, err := redisCli.SMembers(ctx, keysKey).Result()
-				if err != nil {
-					return nil, fmt.Errorf("failed to get all keys: %w", err)
-				}
-				collection = arrToMap(all)
-			} else {
-				for j, keyset := range keysets {
-					if j == 0 {
-						collection = keyset
-					} else {
-						collection = union(collection, keyset)
-					}
-				}
-			}
-			if i == 0 {
-				base = collection
-			} else {
-				base = intersect(base, collection)
-			}
-		}
-
-		result = make([]string, 0, len(base))
-		for key := range base {
-			result = append(result, key)
-		}
+		return result, nil
 	}
 
 	// Apply time filter if specified
