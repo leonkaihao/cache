@@ -42,6 +42,8 @@ func (s *TestSuite) RunAll(t *testing.T) {
 	t.Run(s.Name+"/ContextCancellation", s.TestContextCancellation)
 	t.Run(s.Name+"/ConcurrentUpdateWithTs", s.TestConcurrentUpdateWithTs)
 	t.Run(s.Name+"/ConcurrentClientRegistry", s.TestConcurrentClientRegistry)
+	t.Run(s.Name+"/ConcurrentLabels", s.TestConcurrentLabels)
+	t.Run(s.Name+"/LabelSpecialCharacters", s.TestLabelSpecialCharacters)
 }
 
 // TestBasicCRUD tests basic create, read, update, delete operations
@@ -414,4 +416,94 @@ func (s *TestSuite) TestConcurrentClientRegistry(t *testing.T) {
 	}
 	wg.Wait()
 	assert.Nil(t, cli.Bucket(bkt.Name()))
+}
+
+// TestConcurrentLabels adds labels to one doc from many goroutines: no label
+// may be lost from the doc or from the label index.
+func (s *TestSuite) TestConcurrentLabels(t *testing.T) {
+	ctx := context.Background()
+	bkt, err := s.BucketFactory()
+	require.NoError(t, err)
+	defer func() { _ = bkt.Delete(ctx) }()
+
+	_, err = bkt.Update(ctx, "doc", &TestData{"v"})
+	require.NoError(t, err)
+
+	const n = 20
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			docs, err := bkt.Docs(ctx, []string{"doc"})
+			if !assert.NoError(t, err) {
+				return
+			}
+			assert.NoError(t, docs[0].AddLabels(ctx, []string{fmt.Sprintf("l%d", i), "common"}))
+		}(i)
+	}
+	wg.Wait()
+
+	docs, err := bkt.Docs(ctx, []string{"doc"})
+	require.NoError(t, err)
+	labels, err := docs[0].Labels(ctx)
+	require.NoError(t, err)
+	assert.Len(t, labels, n+1, "labels lost: %v", labels.List())
+	for i := 0; i < n; i++ {
+		keys, err := bkt.Keys(ctx, model.FilterOptions{LabelFilter: [][]string{{fmt.Sprintf("l%d", i)}}})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"doc"}, keys)
+	}
+
+	// Concurrent removal of half the labels.
+	for i := 0; i < n; i += 2 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			assert.NoError(t, docs[0].RemoveLabels(ctx, []string{fmt.Sprintf("l%d", i)}))
+		}(i)
+	}
+	wg.Wait()
+	labels, err = docs[0].Labels(ctx)
+	require.NoError(t, err)
+	assert.Len(t, labels, n/2+1, "labels after removal: %v", labels.List())
+}
+
+// TestLabelSpecialCharacters checks that labels are opaque strings: commas
+// and percent signs survive storage, filtering and deletion.
+func (s *TestSuite) TestLabelSpecialCharacters(t *testing.T) {
+	ctx := context.Background()
+	bkt, err := s.BucketFactory()
+	require.NoError(t, err)
+	defer func() { _ = bkt.Delete(ctx) }()
+
+	doc, err := bkt.Update(ctx, "doc", &TestData{"v"})
+	require.NoError(t, err)
+	special := []string{"a,b", "50%", "%2C", "plain"}
+	require.NoError(t, doc.AddLabels(ctx, special))
+
+	labels, err := doc.Labels(ctx)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, special, labels.List())
+
+	for _, l := range special {
+		keys, err := bkt.Keys(ctx, model.FilterOptions{LabelFilter: [][]string{{l}}})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"doc"}, keys, "label %q", l)
+	}
+	keys, err := bkt.Keys(ctx, model.FilterOptions{LabelFilter: [][]string{{"a"}}})
+	require.NoError(t, err)
+	assert.Empty(t, keys, "\"a,b\" must not be split into \"a\" and \"b\"")
+
+	require.NoError(t, doc.RemoveLabels(ctx, []string{"a,b"}))
+	labels, err = doc.Labels(ctx)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"50%", "%2C", "plain"}, labels.List())
+
+	require.NoError(t, doc.Delete(ctx))
+	for _, l := range special {
+		keys, err := bkt.Keys(ctx, model.FilterOptions{LabelFilter: [][]string{{l}}})
+		require.NoError(t, err)
+		assert.Empty(t, keys, "label %q must be cleaned up on delete", l)
+	}
 }
