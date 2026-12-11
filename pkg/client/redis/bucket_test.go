@@ -426,3 +426,30 @@ func BenchmarkFetchValue(b *testing.B) {
 	}
 	b.StopTimer()
 }
+
+// One key failing (here: its Redis value has the wrong type) must be reported
+// for that key in a *model.BatchError, not fail the other keys.
+func TestBucket_ValuesPerKeyError(t *testing.T) {
+	ctx := context.Background()
+	cli := NewClient(getRedisAddr(), "", 0)
+	bkt, err := NewBucket[testData](cli, "batch-err", coding.NewJsonCoder())
+	require.NoError(t, err)
+	defer func() { _ = bkt.Delete(ctx) }()
+
+	_, err = bkt.Update(ctx, "good", &testData{Data: "v"})
+	require.NoError(t, err)
+	raw := getTestRedisClient(t)
+	defer raw.Close()
+	require.NoError(t, raw.Set(ctx, formatDocKey(bkt, "bad"), "not a hash", 0).Err())
+
+	vals, err := bkt.Values(ctx, []string{"good", "bad", "missing"})
+	var be *model.BatchError
+	require.ErrorAs(t, err, &be)
+	assert.Equal(t, 1, be.Failed)
+	assert.Contains(t, be.KeyErrors, "bad")
+	require.Len(t, vals, 3)
+	require.NotNil(t, vals[0])
+	assert.Equal(t, "v", vals[0].(*testData).Data)
+	assert.Nil(t, vals[1])
+	assert.Nil(t, vals[2])
+}
