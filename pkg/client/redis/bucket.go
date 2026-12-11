@@ -237,7 +237,9 @@ func (bkt *bucket[T]) Keys(ctx context.Context, opt model.FilterOptions) ([]stri
 	return ret, nil
 }
 
-// Scan find all the matched keys with redis scan key pattern within the bucket
+// Scan returns the bucket's keys matching the Redis glob pattern match
+// ("" matches every key). It iterates the bucket's key index with SSCAN, so
+// it never visits other keys in the Redis database.
 func (bkt *bucket[T]) Scan(ctx context.Context, match string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, bkt.timeout)
 	defer cancel()
@@ -246,18 +248,23 @@ func (bkt *bucket[T]) Scan(ctx context.Context, match string) ([]string, error) 
 	var (
 		cursor uint64 = 0
 		result        = []string{}
+		// SSCAN may return an element more than once.
+		seen = map[string]struct{}{}
 	)
-	pattern := formatBucketKeyMatch(bkt, match)
+	keysKey := formatBucketKeys(bkt)
 
 	for {
-		keys, nextCursor, err := redisCli.Scan(ctx, cursor, pattern, 100).Result()
+		keys, nextCursor, err := redisCli.SScan(ctx, keysKey, cursor, match, 100).Result()
 		if err != nil {
-			return nil, fmt.Errorf("fail to scan bucket %v with pattern %v: %w", bkt.name, pattern, err)
+			return nil, fmt.Errorf("fail to scan bucket %v with pattern %v: %w", bkt.name, match, err)
 		}
 
 		for _, key := range keys {
-			trimmedKey := key[len(formatBucketKeys(bkt)):]
-			result = append(result, trimmedKey)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			result = append(result, key)
 		}
 
 		cursor = nextCursor
@@ -352,8 +359,4 @@ func formatBucketKeys(bkt model.CacheBucket) string {
 
 func formatBucketLabels(bkt model.CacheBucket) string {
 	return fmt.Sprintf("%v%v/%v", consts.BUCKET_PREFIX, bkt.Name(), consts.LABELS_PREFIX)
-}
-
-func formatBucketKeyMatch(bkt model.CacheBucket, scan string) string {
-	return fmt.Sprintf("%v%v/%v%v", consts.BUCKET_PREFIX, bkt.Name(), consts.KEYS_PREFIX, scan)
 }

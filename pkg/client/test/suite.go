@@ -46,6 +46,7 @@ func (s *TestSuite) RunAll(t *testing.T) {
 	t.Run(s.Name+"/LabelSpecialCharacters", s.TestLabelSpecialCharacters)
 	t.Run(s.Name+"/RemovedDocIsGone", s.TestRemovedDocIsGone)
 	t.Run(s.Name+"/ExpiryBelongsToKey", s.TestExpiryBelongsToKey)
+	t.Run(s.Name+"/Scan", s.TestScan)
 }
 
 // TestBasicCRUD tests basic create, read, update, delete operations
@@ -603,4 +604,51 @@ func (s *TestSuite) TestExpiryBelongsToKey(t *testing.T) {
 		t.Fatalf("callback %q fired after it was cancelled", tag)
 	case <-time.After(3 * d):
 	}
+}
+
+// TestScan checks that both backends apply the same Redis glob semantics and
+// return only the bucket's own keys.
+func (s *TestSuite) TestScan(t *testing.T) {
+	ctx := context.Background()
+	bkt, err := s.BucketFactory()
+	require.NoError(t, err)
+	defer func() { _ = bkt.Delete(ctx) }()
+
+	keys := []string{"a/b/c", "a/x", "abc", "a*", "a[1]", "b", "user:1", "user:22"}
+	for _, k := range keys {
+		_, err := bkt.Update(ctx, k, &TestData{k})
+		require.NoError(t, err)
+	}
+	doc, err := bkt.Update(ctx, "labelled", &TestData{"v"})
+	require.NoError(t, err)
+	require.NoError(t, doc.AddLabels(ctx, []string{"l"}))
+	all := append([]string{"labelled"}, keys...)
+
+	tests := []struct {
+		pattern string
+		want    []string
+	}{
+		{"*", all},
+		{"", all},
+		{"a*", []string{"a/b/c", "a/x", "abc", "a*", "a[1]"}},
+		{"a/*", []string{"a/b/c", "a/x"}},
+		{"*/c", []string{"a/b/c"}},
+		{"a?c", []string{"abc"}},
+		{"a\\*", []string{"a*"}},
+		{"a\\[1]", []string{"a[1]"}},
+		{"user:?", []string{"user:1"}},
+		{"user:[0-9]*", []string{"user:1", "user:22"}},
+		{"[^a]*", []string{"b", "user:1", "user:22", "labelled"}},
+		{"nomatch*", []string{}},
+	}
+	for _, tt := range tests {
+		got, err := bkt.Scan(ctx, tt.pattern)
+		require.NoError(t, err, "pattern %q", tt.pattern)
+		assert.ElementsMatch(t, tt.want, got, "pattern %q", tt.pattern)
+	}
+
+	require.NoError(t, bkt.Remove(ctx, []string{"b", "a/x"}))
+	got, err := bkt.Scan(ctx, "*")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"labelled", "a/b/c", "abc", "a*", "a[1]", "user:1", "user:22"}, got)
 }

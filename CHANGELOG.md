@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   did not stop it and the callback still fired. In mem a replaced timer that was already firing could
   clear the new one. `Expire` now replaces any expiry set for the key, `CancelExpire`, `Remove`,
   `Delete` and `Clear` cancel it, and a cancelled or replaced callback never runs.
+- **Bucket `Scan` (mem, redis)**: the backends matched patterns differently. Redis returned the
+  bucket's key-index entry as an extra `""` key for `*`, and scanned the whole Redis keyspace; mem
+  used `path.Match`, where `*` stops at `/` and `[` patterns can fail. Both now use Redis glob
+  semantics (`*` matches `/`, `?`, `[...]`, `[^...]`, `\` escapes) and return only the bucket's keys;
+  redis iterates the bucket's key index with `SSCAN`. An empty pattern matches every key.
 - **Module path** is now `github.com/leonkaihao/cache/v3`. `go.mod` still declared `/v2` while the
   release was tagged v3.0.0, so Go modules rejected that tag and v3 could not be installed.
   Update imports from `github.com/leonkaihao/cache/v2/...` to `github.com/leonkaihao/cache/v3/...`.

@@ -20,7 +20,9 @@ type CacheBucket interface {
 	// Efficient for semantic filtering - O(matching_keys).
 	// For key pattern matching, use Scan() instead.
 	Keys(ctx context.Context, opt FilterOptions) ([]string, error)
-	// Scan returns keys matching the pattern using full key iteration.
+	// Scan returns keys matching a Redis glob pattern ('*', '?', '[...]',
+	// '\' escapes; '*' also matches '/'), using full key iteration. An empty
+	// pattern matches every key. Both backends accept the same patterns.
 	// O(total_keys) - use Keys() with label filters for better performance when possible.
 	Scan(ctx context.Context, match string) ([]string, error)
 	Remove(ctx context.Context, keys []string) error
