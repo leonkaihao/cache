@@ -391,7 +391,7 @@ type TimeValue struct {
 
 **Key Changes in v3.0**:
 - Each field maintains its own timestamp (data freshness visibility)
-- Per-field retention (low-frequency fields no longer lost)
+- Per-field retention (low-frequency fields no longer lost); a field is trimmed when it is written
 - Field filtering via `QueryOptions.Fields` (fetch only what you need)
 - Time-based key filtering via `FilterOptions.AfterTs` (replaces `GetUpdatedKeys`)
 - `Timeline()` returns per-field time series instead of merged snapshots
@@ -875,7 +875,7 @@ cache/
 ## Requirements
 
 - Go 1.23 or higher
-- Redis server (for Redis backend)
+- Redis server 6.2 or higher (for Redis backend; Timeline uses Lua scripting and `ZADD GT`)
 
 ## Dependencies
 

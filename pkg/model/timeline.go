@@ -45,6 +45,7 @@ type TimelineData interface {
 	// Results are parallel to keys: results[i] corresponds to keys[i].
 	// nil at results[i] means keys[i] has no time points in the range (not an error).
 	// Non-nil inner slices contain only non-nil *TimeValue pointers.
+	// Snapshots may share *FieldTimeValue pointers for unchanged fields; treat results as read-only.
 	// Returns *BatchError if one or more keys encountered retrieval errors.
 	GetRange(ctx context.Context, keys []string, start, end time.Time, opts QueryOptions) ([][]*TimeValue, error)
 
@@ -64,6 +65,7 @@ type TimelineData interface {
 	// Used for recomputation after historical insertion.
 	// Returns time points where any of the specified fields (or all fields if opts.Fields=nil) changed.
 	// Each element is a non-nil *TimeValue pointer.
+	// Snapshots may share *FieldTimeValue pointers for unchanged fields; treat results as read-only.
 	GetAffectedRange(ctx context.Context, key string, insertedAt time.Time, opts QueryOptions) ([]*TimeValue, error)
 
 	// Remove removes the specified keys from the timeline.
