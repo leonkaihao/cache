@@ -179,69 +179,12 @@ func (bkt *bucket[T]) Keys(ctx context.Context, opt model.FilterOptions) ([]stri
 		return result, nil
 	}
 
-	pipe := redisCli.Pipeline()
-	cmds := map[string]*goredis.StringSliceCmd{}
-
-	for _, labels := range filterSteps {
-		for _, label := range labels {
-			newLabel := formatLabel(bkt, label)
-			cmd := pipe.SMembers(ctx, newLabel)
-			cmds[newLabel] = cmd
-		}
+	keys, err := filterKeysByLabels(ctx, redisCli, formatBucketKeys(bkt), "",
+		func(label string) string { return formatLabel(bkt, label) }, filterSteps, nil)
+	if err != nil {
+		return nil, fmt.Errorf("fail to filter keys by labels: %w", err)
 	}
-
-	if _, err := pipe.Exec(ctx); err != nil && err != goredis.Nil {
-		return nil, fmt.Errorf("fail to get label members: %w", err)
-	}
-
-	filterStepsNew := [][]map[string]bool{}
-	for _, labels := range filterSteps {
-		newMaps := []map[string]bool{}
-		for _, label := range labels {
-			newLabel := formatLabel(bkt, label)
-			result, err := cmds[newLabel].Result()
-			if err != nil && err != goredis.Nil {
-				return nil, fmt.Errorf("fail to get members from label %v: %w", newLabel, err)
-			}
-			newMaps = append(newMaps, arrToMap(result))
-		}
-		filterStepsNew = append(filterStepsNew, newMaps)
-	}
-
-	base := map[string]bool{}
-	for i, keysets := range filterStepsNew {
-		collection := map[string]bool{}
-
-		for j, keyset := range keysets {
-			if j == 0 {
-				collection = keyset
-				continue
-			}
-			collection = union(collection, keyset)
-		}
-
-		if len(keysets) == 0 {
-			result, err := redisCli.SMembers(ctx, formatBucketKeys(bkt)).Result()
-			if err != nil {
-				return nil, fmt.Errorf("fail to get bucket keys: %w", err)
-			}
-			collection = arrToMap(result)
-		}
-
-		if i == 0 {
-			base = collection
-			continue
-		}
-
-		base = intersect(base, collection)
-	}
-
-	ret := make([]string, 0, len(base))
-	for key := range base {
-		ret = append(ret, key)
-	}
-
-	return ret, nil
+	return keys, nil
 }
 
 // Scan returns the bucket's keys matching the Redis glob pattern match
@@ -332,23 +275,7 @@ func arrToMap(src []string) map[string]bool {
 	return result
 }
 
-func intersect(set1, set2 map[string]bool) map[string]bool {
-	for key := range set1 {
-		if _, ok := set2[key]; !ok {
-			delete(set1, key)
-		}
-	}
-	return set1
-}
 
-func union(set1, set2 map[string]bool) map[string]bool {
-	for key := range set2 {
-		if _, ok := set1[key]; !ok {
-			set1[key] = true
-		}
-	}
-	return set1
-}
 
 func formatDocKey(bkt model.CacheBucket, key string) string {
 	return fmt.Sprintf("%v%v/%v%v", consts.BUCKET_PREFIX, bkt.Name(), consts.KEYS_PREFIX, key)

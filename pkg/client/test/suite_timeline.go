@@ -51,6 +51,7 @@ func (suite *TimelineTestSuite) RunAllTests(t *testing.T) {
 	t.Run("RemoveCleansUp", suite.TestRemoveCleansUp)
 	t.Run("RemoveGlobLikeKey", suite.TestRemoveGlobLikeKey)
 	t.Run("InvalidKeys", suite.TestInvalidKeys)
+	t.Run("LabelFilterMatchesReference", suite.TestLabelFilterMatchesReference)
 }
 
 func (suite *TimelineTestSuite) TestAppendAndGetAt(t *testing.T) {
