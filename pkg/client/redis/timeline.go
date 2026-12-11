@@ -886,9 +886,7 @@ func (t *redisTimeline) Clear(ctx context.Context) error {
 	}
 
 	redisCli := t.cli.getRedisCli()
-	pattern := fmt.Sprintf("%s%s/*", consts.TIMELINE_PREFIX, t.name)
-
-	return scanAndDeleteByPrefix(ctx, redisCli, pattern)
+	return scanAndDeleteByPrefix(ctx, redisCli, consts.TIMELINE_PREFIX+t.name+"/")
 }
 
 // Delete removes the timeline instance from the client.

@@ -216,9 +216,7 @@ func (clt *collection) clear(ctx context.Context, key string) error {
 // during the scan may not be deleted. All keys matching "C@{name}/*" are removed.
 func (clt *collection) clearAll(ctx context.Context) error {
 	cli := clt.cli.getRedisCli()
-	pattern := fmt.Sprintf("%s%s/*", consts.CLT_PREFIX, clt.Name())
-
-	return scanAndDeleteByPrefix(ctx, cli, pattern)
+	return scanAndDeleteByPrefix(ctx, cli, consts.CLT_PREFIX+clt.Name()+"/")
 }
 
 func (clt *collection) Delete(ctx context.Context) error {

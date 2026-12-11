@@ -35,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   used `path.Match`, where `*` stops at `/` and `[` patterns can fail. Both now use Redis glob
   semantics (`*` matches `/`, `?`, `[...]`, `[^...]`, `\` escapes) and return only the bucket's keys;
   redis iterates the bucket's key index with `SSCAN`. An empty pattern matches every key.
+- **Clear / Delete (redis)**: bucket `Clear`/`Delete`, collection `ClearAll`/`Delete` and timeline
+  `Clear` built their `SCAN` pattern from the name unescaped, so a name containing `*`, `?` or `[`
+  also deleted other buckets', collections' or timelines' data (clearing bucket `b*` deleted bucket
+  `bx`). Names are now escaped in the pattern.
 - **Module path** is now `github.com/leonkaihao/cache/v3`. `go.mod` still declared `/v2` while the
   release was tagged v3.0.0, so Go modules rejected that tag and v3 could not be installed.
   Update imports from `github.com/leonkaihao/cache/v2/...` to `github.com/leonkaihao/cache/v3/...`.

@@ -32,7 +32,7 @@ func TestScanAndDeleteByPrefix_SuccessfulClear(t *testing.T) {
 	defer redisCli.Close()
 
 	// Create test keys
-	pattern := "test-scan-success-*"
+	prefix := "test-scan-success-"
 	keys := []string{
 		"test-scan-success-key1",
 		"test-scan-success-key2",
@@ -52,7 +52,7 @@ func TestScanAndDeleteByPrefix_SuccessfulClear(t *testing.T) {
 	}
 
 	// Clear using scanAndDeleteByPrefix
-	err := scanAndDeleteByPrefix(ctx, redisCli, pattern)
+	err := scanAndDeleteByPrefix(ctx, redisCli, prefix)
 	require.NoError(t, err)
 
 	// Verify all keys deleted
@@ -69,10 +69,8 @@ func TestScanAndDeleteByPrefix_EmptyResultSet(t *testing.T) {
 	redisCli := getTestRedisClient(t)
 	defer redisCli.Close()
 
-	// Use a pattern that matches nothing
-	pattern := "test-nonexistent-pattern-*"
-
-	err := scanAndDeleteByPrefix(ctx, redisCli, pattern)
+	// Use a prefix that matches nothing
+	err := scanAndDeleteByPrefix(ctx, redisCli, "test-nonexistent-pattern-")
 	require.NoError(t, err, "Should succeed even with no matching keys")
 }
 
@@ -93,7 +91,7 @@ func TestScanAndDeleteByPrefix_LargeKeySet(t *testing.T) {
 	}
 
 	// Clear using scanAndDeleteByPrefix
-	err := scanAndDeleteByPrefix(ctx, redisCli, pattern)
+	err := scanAndDeleteByPrefix(ctx, redisCli, "test-scan-large-")
 	require.NoError(t, err)
 
 	// Verify all keys deleted
@@ -110,8 +108,7 @@ func TestScanAndDeleteByPrefix_ScanFailure(t *testing.T) {
 	redisCli := getTestRedisClient(t)
 	defer redisCli.Close()
 
-	pattern := "test-scan-fail-*"
-	err := scanAndDeleteByPrefix(ctx, redisCli, pattern)
+	err := scanAndDeleteByPrefix(ctx, redisCli, "test-scan-fail-")
 	assert.Error(t, err, "Should return error when SCAN fails")
 }
 
@@ -479,4 +476,49 @@ func TestClear_EmptyDataStructures(t *testing.T) {
 
 	err = tl.Clear(ctx)
 	require.NoError(t, err, "Clearing empty timeline should succeed")
+}
+
+// Glob characters in a name must not make Clear delete other objects' data.
+func TestClear_GlobCharactersInName(t *testing.T) {
+	ctx := context.Background()
+	cli := NewClient(getRedisAddr(), "", 0)
+	redisCli := getTestRedisClient(t)
+	defer redisCli.Close()
+
+	for _, name := range []string{"glob-b*", "glob-b?", "glob-b[a-z]", "glob-b\\"} {
+		victim, err := NewBucket[testData](cli, "glob-bx", coding.NewJsonCoder())
+		require.NoError(t, err)
+		_, err = victim.Update(ctx, "k", &testData{Data: "keep"})
+		require.NoError(t, err)
+
+		bkt, err := NewBucket[testData](cli, name, coding.NewJsonCoder())
+		require.NoError(t, err)
+		_, err = bkt.Update(ctx, "k", &testData{Data: "drop"})
+		require.NoError(t, err)
+		require.NoError(t, bkt.Clear(ctx), name)
+
+		vals, err := victim.Values(ctx, []string{"k"})
+		require.NoError(t, err)
+		require.NotNil(t, vals[0], "clearing bucket %q deleted bucket glob-bx", name)
+		vals, err = bkt.Values(ctx, []string{"k"})
+		require.NoError(t, err)
+		assert.Nil(t, vals[0], "bucket %q was not cleared", name)
+		require.NoError(t, victim.Clear(ctx))
+	}
+
+	keep := cli.Collection("glob-cx")
+	require.NoError(t, keep.Add(ctx, "k", []string{"m"}))
+	require.NoError(t, cli.Collection("glob-c*").ClearAll(ctx))
+	members, err := keep.MembersMap(ctx, "k")
+	require.NoError(t, err)
+	assert.Contains(t, members, "m", "clearing collection glob-c* deleted collection glob-cx")
+	require.NoError(t, keep.ClearAll(ctx))
+
+	tlKeep := cli.Timeline("glob-tx")
+	require.NoError(t, tlKeep.Append(ctx, "k", time.Now(), map[string]string{"f": "v"}, false))
+	require.NoError(t, cli.Timeline("glob-t*").Clear(ctx))
+	got, err := tlKeep.GetLatest(ctx, []string{"k"}, model.QueryOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "v", got[0]["f"].Value, "clearing timeline glob-t* deleted timeline glob-tx")
+	require.NoError(t, tlKeep.Clear(ctx))
 }

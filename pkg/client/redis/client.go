@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/leonkaihao/cache/v3/internal/glob"
 	"github.com/leonkaihao/cache/v3/pkg/model"
 	redis "github.com/redis/go-redis/v9"
 )
@@ -150,14 +151,16 @@ func (cli *client) RemoveTimeline(name string) error {
 	return nil
 }
 
-// scanAndDeleteByPrefix scans all keys matching the given pattern and deletes them in batches.
+// scanAndDeleteByPrefix scans all keys starting with prefix and deletes them in batches.
+// prefix is literal: glob characters in it (e.g. from a bucket name) are escaped.
 // This provides thorough cleanup without relying on tracking sets, ensuring orphaned keys are removed.
 //
 // The operation is non-atomic - keys added during scanning may not be deleted.
 // This is acceptable for startup/reload scenarios where no concurrent writes are expected.
 //
-// Pattern examples: "B@bucket-name/*", "C@collection-name/*", "T@timeline-name/*"
-func scanAndDeleteByPrefix(ctx context.Context, redisCli *redis.Client, pattern string) error {
+// Prefix examples: "B@bucket-name/", "C@collection-name/", "T@timeline-name/"
+func scanAndDeleteByPrefix(ctx context.Context, redisCli *redis.Client, prefix string) error {
+	pattern := glob.Escape(prefix) + "*"
 	const batchSize = 100
 
 	var cursor uint64

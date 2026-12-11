@@ -54,3 +54,24 @@ func TestMatchAbusivePattern(t *testing.T) {
 		t.Fatal("unexpected match")
 	}
 }
+
+func TestEscape(t *testing.T) {
+	for _, s := range []string{"", "plain", "a*", "a?b", "[x]", "a\\b", "*?[]\\", "B@n*/K/"} {
+		p := Escape(s)
+		if !Match(p, s) {
+			t.Errorf("Escape(%q) = %q does not match itself", s, p)
+		}
+		if s != "" && Match(p, s+"x") {
+			t.Errorf("Escape(%q) = %q matches %q", s, p, s+"x")
+		}
+		if !Match(p+"*", s+"/rest") {
+			t.Errorf("Escape(%q)+* = %q does not match a key under it", s, p+"*")
+		}
+	}
+	if Match(Escape("a*")+"*", "ab/x") {
+		t.Error(`Escape("a*")+"*" matched "ab/x"`)
+	}
+	if Match(Escape("a?")+"*", "ab/x") {
+		t.Error(`Escape("a?")+"*" matched "ab/x"`)
+	}
+}
