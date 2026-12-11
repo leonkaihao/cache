@@ -416,3 +416,67 @@ func newTestRedisClient(t *testing.T) model.CacheClient {
 	cli := NewClient(getRedisAddr(), "", 0)
 	return cli
 }
+
+// TestRedisTimeline_BatchErrors checks that per-key failures are reported in
+// a *model.BatchError and do not hide results for the other keys.
+func TestRedisTimeline_BatchErrors(t *testing.T) {
+	cli := newTestRedisClient(t)
+	tl := cli.Timeline(fmt.Sprintf("test_batch_err_%d", time.Now().UnixNano()))
+	defer func() { _ = tl.Delete(context.Background()) }()
+	ctx := context.Background()
+	ts := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	require.NoError(t, tl.Append(ctx, "good", ts, map[string]string{"f": "v"}, false))
+	require.NoError(t, tl.Append(ctx, "bad", ts, map[string]string{"f": "v"}, false))
+	// Corrupt "bad": its field key now holds a string, so ZSET reads fail.
+	rc := cli.(*client).getRedisCli()
+	require.NoError(t, rc.Set(ctx, formatTimelineField(tl.Name(), "bad", "f"), "x", 0).Err())
+
+	keys := []string{"good", "bad"}
+	assertPartial := func(err error, goodOK bool) {
+		t.Helper()
+		var be *model.BatchError
+		require.ErrorAs(t, err, &be)
+		assert.Equal(t, 1, be.Failed)
+		assert.Contains(t, be.KeyErrors, "bad")
+		assert.True(t, goodOK, "result for the healthy key must survive")
+	}
+
+	at, err := tl.GetAt(ctx, keys, ts, model.QueryOptions{})
+	assertPartial(err, at[0] != nil && at[0]["f"].Value == "v")
+	assert.Nil(t, at[1])
+
+	latest, err := tl.GetLatest(ctx, keys, model.QueryOptions{})
+	assertPartial(err, latest[0] != nil)
+
+	rng, err := tl.GetRange(ctx, keys, ts, ts, model.QueryOptions{})
+	assertPartial(err, len(rng[0]) == 1)
+	assert.Nil(t, rng[1])
+
+	_, err = tl.GetAffectedRange(ctx, "bad", ts, model.QueryOptions{})
+	assert.Error(t, err)
+	_, err = tl.Timeline(ctx, "bad", model.QueryOptions{})
+	assert.Error(t, err)
+}
+
+// TestRedisTimeline_UnreachableServer checks that connection failures surface
+// as errors instead of empty "no data" results.
+func TestRedisTimeline_UnreachableServer(t *testing.T) {
+	cli := NewClient("127.0.0.1:1", "", 0)
+	tl := cli.Timeline("unreachable")
+	ctx := context.Background()
+	keys := []string{"a", "b"}
+	opts := model.QueryOptions{Fields: []string{"f"}}
+
+	_, err := tl.GetAt(ctx, keys, time.Now(), opts)
+	var be *model.BatchError
+	require.ErrorAs(t, err, &be)
+	assert.Equal(t, 2, be.Failed)
+
+	_, err = tl.GetRange(ctx, keys, time.Now(), time.Now(), opts)
+	require.ErrorAs(t, err, &be)
+	assert.Equal(t, 2, be.Failed)
+
+	_, err = tl.GetLatest(ctx, keys, model.QueryOptions{})
+	assert.Error(t, err, "field discovery failure must be returned")
+}
