@@ -1,6 +1,6 @@
 package logger
 
-import "github.com/leonkaihao/cache/v2/pkg/model"
+import "github.com/leonkaihao/cache/v3/pkg/model"
 
 func NewSilentLogger() model.Logger {
 	return &SilentLogger{}

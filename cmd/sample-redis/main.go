@@ -5,9 +5,9 @@ import (
 	"log"
 	"time"
 
-	cache "github.com/leonkaihao/cache/v2/pkg/client/redis"
-	cachecoding "github.com/leonkaihao/cache/v2/pkg/coding"
-	"github.com/leonkaihao/cache/v2/pkg/model"
+	cache "github.com/leonkaihao/cache/v3/pkg/client/redis"
+	cachecoding "github.com/leonkaihao/cache/v3/pkg/coding"
+	"github.com/leonkaihao/cache/v3/pkg/model"
 )
 
 type Foo struct {

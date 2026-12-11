@@ -4,7 +4,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/leonkaihao/cache/v2/pkg/logger"
+	"github.com/leonkaihao/cache/v3/pkg/logger"
 )
 
 // TestMain sets up the test environment for all tests and benchmarks in this package.

@@ -8,9 +8,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/leonkaihao/cache/v2/internal/tlsnap"
-	"github.com/leonkaihao/cache/v2/pkg/consts"
-	"github.com/leonkaihao/cache/v2/pkg/model"
+	"github.com/leonkaihao/cache/v3/internal/tlsnap"
+	"github.com/leonkaihao/cache/v3/pkg/consts"
+	"github.com/leonkaihao/cache/v3/pkg/model"
 	redis "github.com/redis/go-redis/v9"
 )
 

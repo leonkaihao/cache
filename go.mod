@@ -1,4 +1,4 @@
-module github.com/leonkaihao/cache/v2
+module github.com/leonkaihao/cache/v3
 
 go 1.20
 

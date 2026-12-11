@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/leonkaihao/cache/v2/pkg/client/test"
-	"github.com/leonkaihao/cache/v2/pkg/model"
+	"github.com/leonkaihao/cache/v3/pkg/client/test"
+	"github.com/leonkaihao/cache/v3/pkg/model"
 )
 
 // TestTimelineSuite runs the backend-agnostic timeline behaviour suite, which

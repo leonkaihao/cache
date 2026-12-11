@@ -5,9 +5,9 @@ package redis
 import (
 	"testing"
 
-	"github.com/leonkaihao/cache/v2/pkg/client/test"
-	"github.com/leonkaihao/cache/v2/pkg/coding"
-	"github.com/leonkaihao/cache/v2/pkg/model"
+	"github.com/leonkaihao/cache/v3/pkg/client/test"
+	"github.com/leonkaihao/cache/v3/pkg/coding"
+	"github.com/leonkaihao/cache/v3/pkg/model"
 )
 
 func TestRedisSuite(t *testing.T) {
