@@ -58,14 +58,6 @@ func (doc *cacheDoc[T]) Val(ctx context.Context) (any, error) {
 	return data, nil
 }
 
-func (doc *cacheDoc[T]) saveInBucket(ctx context.Context) error {
-	redisCli := doc.bucket.cli.getRedisCli()
-	if err := redisCli.SAdd(ctx, formatBucketKeys(doc.bucket), doc.key).Err(); err != nil {
-		return fmt.Errorf("fail to save doc in bucket: %w", err)
-	}
-	return nil
-}
-
 func (doc *cacheDoc[T]) SetValue(ctx context.Context, val any) error {
 	ctx, cancel := context.WithTimeout(ctx, doc.bucket.timeout)
 	defer cancel()
@@ -78,17 +70,38 @@ func (doc *cacheDoc[T]) SetValue(ctx context.Context, val any) error {
 		return fmt.Errorf("fail to encode value: %w", err)
 	}
 
-	if err := redisCli.HSet(ctx, newKey, CACHEDOC_VAL, string(data)).Err(); err != nil {
+	// Value and bucket membership change together, or not at all.
+	_, err = redisCli.TxPipelined(ctx, func(p goredis.Pipeliner) error {
+		p.HSet(ctx, newKey, CACHEDOC_VAL, string(data))
+		p.SAdd(ctx, formatBucketKeys(doc.bucket), doc.key)
+		return nil
+	})
+	if err != nil {
 		return fmt.Errorf("fail to set value of cache doc %v: %w", newKey, err)
 	}
-
-	if err := doc.saveInBucket(ctx); err != nil {
-		return err
-	}
-
 	return nil
 }
 
+// maxTxRetries bounds optimistic-transaction retries. Each retry means
+// another writer committed to the same doc in between, so N concurrent
+// writers need at most N attempts.
+const maxTxRetries = 64
+
+// watchRetry runs fn as an optimistic transaction over keys (WATCH, read,
+// MULTI/EXEC), retrying while a concurrent writer invalidates it.
+func watchRetry(ctx context.Context, rc *goredis.Client, fn func(tx *goredis.Tx) error, keys ...string) error {
+	for i := 0; i < maxTxRetries; i++ {
+		err := rc.Watch(ctx, fn, keys...)
+		if err != goredis.TxFailedErr {
+			return err
+		}
+	}
+	return fmt.Errorf("transaction on %v aborted: too much contention after %d attempts", keys, maxTxRetries)
+}
+
+// SetValueWithTs writes val only if ts is after the stored timestamp. The
+// check and the write form one optimistic transaction, so a concurrent
+// writer with an older timestamp can never overwrite a newer value.
 func (doc *cacheDoc[T]) SetValueWithTs(ctx context.Context, val any, ts time.Time) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, doc.bucket.timeout)
 	defer cancel()
@@ -101,37 +114,38 @@ func (doc *cacheDoc[T]) SetValueWithTs(ctx context.Context, val any, ts time.Tim
 		return false, fmt.Errorf("fail to encode value: %w", err)
 	}
 
-	// Check existing timestamp
-	tsStr, err := redisCli.HGet(ctx, newKey, CACHEDOC_TS).Result()
-	if err != nil && err != goredis.Nil {
-		return false, fmt.Errorf("fail to get timestamp: %w", err)
-	}
-
-	if err != goredis.Nil { // Has existing timestamp
-		preTs, err := time.Parse(time.RFC3339Nano, tsStr)
-		if err != nil {
-			return false, fmt.Errorf("fail to parse timestamp: %w", err)
+	var updated bool
+	err = watchRetry(ctx, redisCli, func(tx *goredis.Tx) error {
+		updated = false
+		tsStr, err := tx.HGet(ctx, newKey, CACHEDOC_TS).Result()
+		if err != nil && err != goredis.Nil {
+			return fmt.Errorf("fail to get timestamp: %w", err)
 		}
-		if !ts.After(preTs) {
-			Logger.Debug("SetValueWithTs: not updated, incoming time not after current time",
-				"key", newKey, "incoming", ts, "current", preTs)
-			return false, nil
+		if err != goredis.Nil { // Has existing timestamp
+			preTs, err := time.Parse(time.RFC3339Nano, tsStr)
+			if err != nil {
+				return fmt.Errorf("fail to parse timestamp: %w", err)
+			}
+			if !ts.After(preTs) {
+				Logger.Debug("SetValueWithTs: not updated, incoming time not after current time",
+					"key", newKey, "incoming", ts, "current", preTs)
+				return nil
+			}
 		}
+		_, err = tx.TxPipelined(ctx, func(p goredis.Pipeliner) error {
+			p.HSet(ctx, newKey, CACHEDOC_TS, ts.UTC().Format(time.RFC3339Nano), CACHEDOC_VAL, string(data))
+			p.SAdd(ctx, formatBucketKeys(doc.bucket), doc.key)
+			return nil
+		})
+		if err == nil {
+			updated = true
+		}
+		return err
+	}, newKey)
+	if err != nil {
+		return false, fmt.Errorf("fail to update doc %v: %w", newKey, err)
 	}
-
-	// Update both fields atomically
-	pipe := redisCli.Pipeline()
-	pipe.HSet(ctx, newKey, CACHEDOC_TS, ts.UTC().Format(time.RFC3339Nano))
-	pipe.HSet(ctx, newKey, CACHEDOC_VAL, string(data))
-	if _, err := pipe.Exec(ctx); err != nil {
-		return false, fmt.Errorf("fail to update doc: %w", err)
-	}
-
-	if err := doc.saveInBucket(ctx); err != nil {
-		return false, err
-	}
-
-	return true, nil
+	return updated, nil
 }
 
 func (doc *cacheDoc[T]) WithTime(ctx context.Context, ts time.Time) error {
