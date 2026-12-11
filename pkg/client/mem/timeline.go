@@ -69,8 +69,8 @@ func (t *memTimeline) Append(ctx context.Context, key string, ts time.Time, data
 	default:
 	}
 
-	if key == "" {
-		return fmt.Errorf("key cannot be empty")
+	if err := model.ValidateTimelineKey(key); err != nil {
+		return err
 	}
 	if len(data) == 0 {
 		return nil
@@ -219,12 +219,17 @@ func (t *memTimeline) GetAt(ctx context.Context, keys []string, ts time.Time, op
 	}
 
 	results := make([]map[string]*model.FieldTimeValue, len(keys))
+	be := model.NewBatchError(len(keys))
 	for i, key := range keys {
+		if err := model.ValidateTimelineKey(key); err != nil {
+			be.Add(key, err)
+			continue
+		}
 		if td, ok := t.data[key]; ok {
 			results[i] = td.pointState(filter, func(ft *fieldTimeline) *skiplist.Element { return ft.floor(tsMicros) })
 		}
 	}
-	return results, nil
+	return results, be.OrNil()
 }
 
 // GetRange returns all complete states in [start, end] for each key.
@@ -246,12 +251,17 @@ func (t *memTimeline) GetRange(ctx context.Context, keys []string, start, end ti
 	}
 
 	results := make([][]*model.TimeValue, len(keys))
+	be := model.NewBatchError(len(keys))
 	for i, key := range keys {
+		if err := model.ValidateTimelineKey(key); err != nil {
+			be.Add(key, err)
+			continue
+		}
 		if td, ok := t.data[key]; ok {
 			results[i] = td.snapshots(filter, startMicros, endMicros)
 		}
 	}
-	return results, nil
+	return results, be.OrNil()
 }
 
 // GetLatest returns the complete merged state at the most recent timestamp for each key.
@@ -271,12 +281,17 @@ func (t *memTimeline) GetLatest(ctx context.Context, keys []string, opts model.Q
 	}
 
 	results := make([]map[string]*model.FieldTimeValue, len(keys))
+	be := model.NewBatchError(len(keys))
 	for i, key := range keys {
+		if err := model.ValidateTimelineKey(key); err != nil {
+			be.Add(key, err)
+			continue
+		}
 		if td, ok := t.data[key]; ok {
 			results[i] = td.pointState(filter, func(ft *fieldTimeline) *skiplist.Element { return ft.points.Back() })
 		}
 	}
-	return results, nil
+	return results, be.OrNil()
 }
 
 // Timeline returns field-grouped time series for the key.
@@ -287,8 +302,8 @@ func (t *memTimeline) Timeline(ctx context.Context, key string, opts model.Query
 	default:
 	}
 
-	if key == "" {
-		return nil, fmt.Errorf("key cannot be empty")
+	if err := model.ValidateTimelineKey(key); err != nil {
+		return nil, err
 	}
 
 	filter := tlsnap.Fields(opts.Fields)
@@ -332,8 +347,8 @@ func (t *memTimeline) GetAffectedRange(ctx context.Context, key string, inserted
 	default:
 	}
 
-	if key == "" {
-		return nil, fmt.Errorf("key cannot be empty")
+	if err := model.ValidateTimelineKey(key); err != nil {
+		return nil, err
 	}
 
 	insertedMicros := normalizeTimestamp(insertedAt)
@@ -439,6 +454,10 @@ func (t *memTimeline) AddKeyLabels(ctx context.Context, key string, labels []str
 	default:
 	}
 
+	if err := model.ValidateTimelineKey(key); err != nil {
+		return err
+	}
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -466,6 +485,10 @@ func (t *memTimeline) RemoveKeyLabels(ctx context.Context, key string, labels []
 	default:
 	}
 
+	if err := model.ValidateTimelineKey(key); err != nil {
+		return err
+	}
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -489,6 +512,10 @@ func (t *memTimeline) KeyLabels(ctx context.Context, key string) (model.LabelSet
 	default:
 	}
 
+	if err := model.ValidateTimelineKey(key); err != nil {
+		return nil, err
+	}
+
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
@@ -505,6 +532,12 @@ func (t *memTimeline) Remove(ctx context.Context, keys []string) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	default:
+	}
+
+	for _, key := range keys {
+		if err := model.ValidateTimelineKey(key); err != nil {
+			return err
+		}
 	}
 
 	t.mu.Lock()

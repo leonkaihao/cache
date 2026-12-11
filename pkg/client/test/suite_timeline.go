@@ -2,6 +2,7 @@ package test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -49,6 +50,7 @@ func (suite *TimelineTestSuite) RunAllTests(t *testing.T) {
 	t.Run("ConcurrentConflictingAppends", suite.TestConcurrentConflictingAppends)
 	t.Run("RemoveCleansUp", suite.TestRemoveCleansUp)
 	t.Run("RemoveGlobLikeKey", suite.TestRemoveGlobLikeKey)
+	t.Run("InvalidKeys", suite.TestInvalidKeys)
 }
 
 func (suite *TimelineTestSuite) TestAppendAndGetAt(t *testing.T) {
@@ -898,4 +900,65 @@ func (suite *TimelineTestSuite) TestRemoveGlobLikeKey(t *testing.T) {
 	assert.Nil(t, latest[0])
 	require.NotNil(t, latest[1], "removing k* must not delete k1's data")
 	assert.Equal(t, "plain", latest[1]["f"].Value)
+}
+
+// TestInvalidKeys checks that keys containing '/' are rejected by every
+// method that takes a key. In the Redis layout '/' separates key and field,
+// so such a key could read or overwrite another key's data.
+func (suite *TimelineTestSuite) TestInvalidKeys(t *testing.T) {
+	tl := suite.CreateTimeline("test_invalid_keys")
+	defer suite.Cleanup()
+	ctx := context.Background()
+	ts := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	invalid := func(err error) {
+		t.Helper()
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, model.ErrInvalidKey), "want ErrInvalidKey, got %v", err)
+	}
+
+	// Field names may contain '/'; only keys are restricted.
+	require.NoError(t, tl.Append(ctx, "a", ts, map[string]string{"x/F/y": "owned-by-a"}, false))
+
+	invalid(tl.Append(ctx, "a/F/x", ts, map[string]string{"y": "v"}, false))
+	invalid(tl.Insert(ctx, "a/F/x", ts, map[string]string{"y": "v"}, false))
+	invalid(tl.Append(ctx, "", ts, map[string]string{"y": "v"}, false))
+	invalid(tl.AddKeyLabels(ctx, "a/b", []string{"l"}))
+	invalid(tl.RemoveKeyLabels(ctx, "a/b", []string{"l"}))
+	_, err := tl.KeyLabels(ctx, "a/b")
+	invalid(err)
+	_, err = tl.Timeline(ctx, "a/F/x", model.QueryOptions{})
+	invalid(err)
+	_, err = tl.GetAffectedRange(ctx, "a/F/x", ts, model.QueryOptions{})
+	invalid(err)
+	invalid(tl.Remove(ctx, []string{"a/F/x"}))
+
+	// Batch reads: the invalid key fails alone, and never sees a's data.
+	keys := []string{"a", "a/F/x"}
+	assertBatch := func(err error) {
+		t.Helper()
+		var be *model.BatchError
+		require.True(t, errors.As(err, &be), "want *BatchError, got %v", err)
+		assert.Equal(t, 1, be.Failed)
+		invalid(be.KeyErrors["a/F/x"])
+	}
+	latest, err := tl.GetLatest(ctx, keys, model.QueryOptions{})
+	assertBatch(err)
+	require.NotNil(t, latest[0])
+	assert.Nil(t, latest[1])
+	at, err := tl.GetAt(ctx, keys, ts, model.QueryOptions{})
+	assertBatch(err)
+	assert.NotNil(t, at[0])
+	assert.Nil(t, at[1])
+	rng, err := tl.GetRange(ctx, keys, ts, ts, model.QueryOptions{})
+	assertBatch(err)
+	assert.Len(t, rng[0], 1)
+	assert.Nil(t, rng[1])
+
+	// Rejected calls changed nothing.
+	tline, err := tl.Timeline(ctx, "a", model.QueryOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "owned-by-a", tline["x/F/y"][0].Value)
+	all, err := tl.Keys(ctx, model.FilterOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a"}, all)
 }

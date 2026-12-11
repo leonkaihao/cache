@@ -164,8 +164,8 @@ func (t *redisTimeline) Append(ctx context.Context, key string, ts time.Time, da
 	default:
 	}
 
-	if key == "" {
-		return fmt.Errorf("key cannot be empty")
+	if err := model.ValidateTimelineKey(key); err != nil {
+		return err
 	}
 	if len(data) == 0 {
 		return nil
@@ -320,6 +320,23 @@ func (t *redisTimeline) keyFields(ctx context.Context, key string, opts model.Qu
 	return fields, nil
 }
 
+// invalidKeys validates every key of a batch read and records failures in
+// be. It returns the per-key errors, or nil when every key is valid; invalid
+// keys must not be sent to Redis, where they could address another key.
+func invalidKeys(keys []string, be *model.BatchError) []error {
+	var errs []error
+	for i, key := range keys {
+		if err := model.ValidateTimelineKey(key); err != nil {
+			if errs == nil {
+				errs = make([]error, len(keys))
+			}
+			errs[i] = err
+			be.Add(key, err)
+		}
+	}
+	return errs
+}
+
 // pointQuery reads at most one point per (key, field), using query to queue
 // the command for a field ZSET, and assembles one state map per key.
 func (t *redisTimeline) pointQuery(ctx context.Context, keys []string, opts model.QueryOptions,
@@ -330,20 +347,27 @@ func (t *redisTimeline) pointQuery(ctx context.Context, keys []string, opts mode
 	if err != nil {
 		return nil, err
 	}
+	be := model.NewBatchError(len(keys))
+	invalid := invalidKeys(keys, be)
 	nf := len(fields)
 	if nf == 0 || len(keys) == 0 {
-		return results, nil
+		return results, be.OrNil()
 	}
 
 	cmds := make([]*redis.StringSliceCmd, len(keys)*nf)
 	keyErrs := execPerKey(ctx, t.cli.getRedisCli(), len(keys), nf, func(p redis.Pipeliner, i int) {
+		if invalid != nil && invalid[i] != nil {
+			return
+		}
 		for j, field := range fields {
 			cmds[i*nf+j] = query(p, formatTimelineField(t.name, keys[i], field))
 		}
 	})
 
-	be := model.NewBatchError(len(keys))
 	for i, key := range keys {
+		if invalid != nil && invalid[i] != nil {
+			continue
+		}
 		if keyErrs != nil && keyErrs[i] != nil {
 			be.Add(key, keyErrs[i])
 			continue
@@ -412,6 +436,7 @@ func (t *redisTimeline) GetLatest(ctx context.Context, keys []string, opts model
 func (t *redisTimeline) rangeQuery(ctx context.Context, keys, fields []string, startMicros int64, end string) ([][]*model.TimeValue, *model.BatchError) {
 	results := make([][]*model.TimeValue, len(keys))
 	be := model.NewBatchError(len(keys))
+	invalid := invalidKeys(keys, be)
 	nf := len(fields)
 	if nf == 0 || len(keys) == 0 {
 		return results, be
@@ -422,6 +447,9 @@ func (t *redisTimeline) rangeQuery(ctx context.Context, keys, fields []string, s
 	rangeCmds := make([]*redis.StringSliceCmd, len(keys)*nf)
 	priorCmds := make([]*redis.StringSliceCmd, len(keys)*nf)
 	keyErrs := execPerKey(ctx, t.cli.getRedisCli(), len(keys), 2*nf, func(p redis.Pipeliner, i int) {
+		if invalid != nil && invalid[i] != nil {
+			return
+		}
 		for j, field := range fields {
 			fieldKey := formatTimelineField(t.name, keys[i], field)
 			rangeCmds[i*nf+j] = p.ZRangeByScore(ctx, fieldKey, inRange)
@@ -431,6 +459,9 @@ func (t *redisTimeline) rangeQuery(ctx context.Context, keys, fields []string, s
 
 	series := make([]tlsnap.Series, 0, nf)
 	for i, key := range keys {
+		if invalid != nil && invalid[i] != nil {
+			continue
+		}
 		if keyErrs != nil && keyErrs[i] != nil {
 			be.Add(key, keyErrs[i])
 			continue
@@ -497,8 +528,8 @@ func (t *redisTimeline) Timeline(ctx context.Context, key string, opts model.Que
 	default:
 	}
 
-	if key == "" {
-		return nil, fmt.Errorf("key cannot be empty")
+	if err := model.ValidateTimelineKey(key); err != nil {
+		return nil, err
 	}
 
 	fields, err := t.keyFields(ctx, key, opts)
@@ -549,8 +580,8 @@ func (t *redisTimeline) GetAffectedRange(ctx context.Context, key string, insert
 	default:
 	}
 
-	if key == "" {
-		return nil, fmt.Errorf("key cannot be empty")
+	if err := model.ValidateTimelineKey(key); err != nil {
+		return nil, err
 	}
 
 	fields, err := t.keyFields(ctx, key, opts)
@@ -685,6 +716,10 @@ func (t *redisTimeline) AddKeyLabels(ctx context.Context, key string, labels []s
 	default:
 	}
 
+	if err := model.ValidateTimelineKey(key); err != nil {
+		return err
+	}
+
 	redisCli := t.cli.getRedisCli()
 	pipe := redisCli.Pipeline()
 	labelsKey := formatTimelineLabels(t.name)
@@ -714,6 +749,10 @@ func (t *redisTimeline) RemoveKeyLabels(ctx context.Context, key string, labels 
 	default:
 	}
 
+	if err := model.ValidateTimelineKey(key); err != nil {
+		return err
+	}
+
 	redisCli := t.cli.getRedisCli()
 	pipe := redisCli.Pipeline()
 	keyLabelsKey := formatTimelineKeyLabels(t.name, key)
@@ -739,6 +778,10 @@ func (t *redisTimeline) KeyLabels(ctx context.Context, key string) (model.LabelS
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	default:
+	}
+
+	if err := model.ValidateTimelineKey(key); err != nil {
+		return nil, err
 	}
 
 	redisCli := t.cli.getRedisCli()
@@ -769,6 +812,13 @@ func (t *redisTimeline) Remove(ctx context.Context, keys []string) error {
 	}
 	if len(keys) == 0 {
 		return nil
+	}
+	// Validate every key before touching anything: an invalid key could
+	// address another key's field ZSETs.
+	for _, key := range keys {
+		if err := model.ValidateTimelineKey(key); err != nil {
+			return err
+		}
 	}
 
 	rc := t.cli.getRedisCli()
