@@ -41,6 +41,7 @@ func (s *TestSuite) RunAll(t *testing.T) {
 	t.Run(s.Name+"/ErrorCases", s.TestErrorCases)
 	t.Run(s.Name+"/ContextCancellation", s.TestContextCancellation)
 	t.Run(s.Name+"/ConcurrentUpdateWithTs", s.TestConcurrentUpdateWithTs)
+	t.Run(s.Name+"/ConcurrentClientRegistry", s.TestConcurrentClientRegistry)
 }
 
 // TestBasicCRUD tests basic create, read, update, delete operations
@@ -382,4 +383,35 @@ func (s *TestSuite) TestConcurrentUpdateWithTs(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, ts.Equal(base.Add(writers*time.Second)), "trial %d: timestamp %v", trial, ts)
 	}
+}
+
+// TestConcurrentClientRegistry uses the client's bucket, collection and
+// timeline registries from many goroutines; run with -race.
+func (s *TestSuite) TestConcurrentClientRegistry(t *testing.T) {
+	cli := s.ClientFactory()
+	bkt, err := s.BucketFactory()
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				name := fmt.Sprintf("reg%d_%d", g, i%5)
+				cli.WithBucket(bkt)
+				_ = cli.Bucket(bkt.Name())
+				_ = cli.Buckets()
+				_ = cli.Collection(name)
+				_ = cli.Collections()
+				cli.RemoveCollection(name)
+				_ = cli.Timeline(name)
+				_ = cli.Timelines()
+				_ = cli.RemoveTimeline(name)
+			}
+			cli.RemoveBucket(bkt.Name())
+		}(g)
+	}
+	wg.Wait()
+	assert.Nil(t, cli.Bucket(bkt.Name()))
 }
