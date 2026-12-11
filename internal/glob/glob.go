@@ -8,6 +8,29 @@
 // the way Redis interprets them.
 package glob
 
+// Escape returns a pattern that matches exactly s, by backslash-escaping
+// the characters Match treats specially.
+func Escape(s string) string {
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '*', '?', '[', ']', '\\':
+			if b == nil {
+				b = make([]byte, 0, len(s)+8)
+				b = append(b, s[:i]...)
+			}
+			b = append(b, '\\')
+		}
+		if b != nil {
+			b = append(b, s[i])
+		}
+	}
+	if b == nil {
+		return s
+	}
+	return string(b)
+}
+
 // Match reports whether s matches the Redis glob pattern.
 func Match(pattern, s string) bool {
 	// SCAN/SSCAN skip matching for exactly "*", so it also matches "".

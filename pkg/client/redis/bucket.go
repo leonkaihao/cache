@@ -314,9 +314,7 @@ func (bkt *bucket[T]) clear(ctx context.Context) error {
 	defer cancel()
 
 	redisCli := bkt.cli.getRedisCli()
-	pattern := fmt.Sprintf("%s%s/*", consts.BUCKET_PREFIX, bkt.name)
-
-	return scanAndDeleteByPrefix(ctx, redisCli, pattern)
+	return scanAndDeleteByPrefix(ctx, redisCli, consts.BUCKET_PREFIX+bkt.name+"/")
 }
 
 func arrToMap(src []string) map[string]bool {
