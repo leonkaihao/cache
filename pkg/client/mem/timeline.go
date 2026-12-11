@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/huandu/skiplist"
-	"github.com/leonkaihao/cache/v2/pkg/client/internal/tlsnap"
+	"github.com/leonkaihao/cache/v2/internal/tlsnap"
 	"github.com/leonkaihao/cache/v2/pkg/model"
 )
 
