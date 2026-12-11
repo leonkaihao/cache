@@ -45,6 +45,7 @@ func (s *TestSuite) RunAll(t *testing.T) {
 	t.Run(s.Name+"/ConcurrentLabels", s.TestConcurrentLabels)
 	t.Run(s.Name+"/LabelSpecialCharacters", s.TestLabelSpecialCharacters)
 	t.Run(s.Name+"/RemovedDocIsGone", s.TestRemovedDocIsGone)
+	t.Run(s.Name+"/ExpiryBelongsToKey", s.TestExpiryBelongsToKey)
 }
 
 // TestBasicCRUD tests basic create, read, update, delete operations
@@ -543,4 +544,63 @@ func (s *TestSuite) TestRemovedDocIsGone(t *testing.T) {
 	vals, err := bkt.Values(ctx, []string{"gone"})
 	require.NoError(t, err)
 	assert.Nil(t, vals[0])
+}
+
+// TestExpiryBelongsToKey checks that an expiry timer belongs to the key, not
+// to the doc handle that set it: any handle can cancel or replace it, and
+// removing the key cancels it.
+func (s *TestSuite) TestExpiryBelongsToKey(t *testing.T) {
+	ctx := context.Background()
+	bkt, err := s.BucketFactory()
+	require.NoError(t, err)
+	defer func() { _ = bkt.Delete(ctx) }()
+
+	const d = 100 * time.Millisecond
+	fired := make(chan string, 16)
+	onExpire := func(tag string) func(model.CacheDoc) {
+		return func(model.CacheDoc) { fired <- tag }
+	}
+	handle := func(key string) model.CacheDoc {
+		docs, err := bkt.Docs(ctx, []string{key})
+		require.NoError(t, err)
+		require.NotNil(t, docs[0])
+		return docs[0]
+	}
+	for _, k := range []string{"cancel", "remove", "replace", "clear"} {
+		_, err := bkt.Update(ctx, k, &TestData{"v"})
+		require.NoError(t, err)
+	}
+
+	// Cancel through a different handle.
+	require.NoError(t, handle("cancel").Expire(d, onExpire("cancel")))
+	require.NoError(t, handle("cancel").CancelExpire())
+
+	// Removing the key cancels its timer.
+	require.NoError(t, handle("remove").Expire(d, onExpire("remove")))
+	require.NoError(t, bkt.Remove(ctx, []string{"remove"}))
+
+	// A second Expire replaces the first, whichever handle sets it.
+	require.NoError(t, handle("replace").Expire(d, onExpire("replace-old")))
+	require.NoError(t, handle("replace").Expire(2*d, onExpire("replace-new")))
+
+	select {
+	case tag := <-fired:
+		t.Fatalf("callback %q fired; want none before %v", tag, 2*d)
+	case <-time.After(d + d/2):
+	}
+	select {
+	case tag := <-fired:
+		assert.Equal(t, "replace-new", tag)
+	case <-time.After(2 * d):
+		t.Fatal("replacement timer did not fire")
+	}
+
+	// Clear cancels every timer of the bucket.
+	require.NoError(t, handle("clear").Expire(d, onExpire("clear")))
+	require.NoError(t, bkt.Clear(ctx))
+	select {
+	case tag := <-fired:
+		t.Fatalf("callback %q fired after it was cancelled", tag)
+	case <-time.After(3 * d):
+	}
 }
