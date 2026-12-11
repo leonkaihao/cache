@@ -3,11 +3,11 @@ package mem
 import (
 	"context"
 	"fmt"
-	"path"
 	"sync"
 	"time"
 
 	"github.com/leonkaihao/cache/v3/internal/expiry"
+	"github.com/leonkaihao/cache/v3/internal/glob"
 	"github.com/leonkaihao/cache/v3/pkg/model"
 )
 
@@ -241,11 +241,7 @@ func (bkt *bucket[T]) Scan(ctx context.Context, match string) ([]string, error) 
 
 	result := []string{}
 	for k := range bkt.docs {
-		matched, err := path.Match(match, k)
-		if err != nil {
-			return nil, fmt.Errorf("invalid pattern %q: %w", match, err)
-		}
-		if matched {
+		if match == "" || glob.Match(match, k) {
 			result = append(result, k)
 		}
 	}
