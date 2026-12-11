@@ -860,6 +860,8 @@ cache/
 ├── cmd/
 │   ├── sample-mem/      # In-memory cache example
 │   └── sample-redis/    # Redis cache example
+├── internal/
+│   └── tlsnap/          # Timeline snapshot merging shared by backends (not public API)
 ├── pkg/
 │   ├── client/
 │   │   ├── mem/         # In-memory implementation
