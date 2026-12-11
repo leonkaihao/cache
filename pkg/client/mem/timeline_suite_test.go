@@ -24,3 +24,19 @@ func TestTimelineSuite(t *testing.T) {
 	}
 	suite.RunAllTests(t)
 }
+
+// BenchmarkTimelineSuite runs the backend-agnostic timeline benchmarks.
+func BenchmarkTimelineSuite(b *testing.B) {
+	cli := NewClient()
+	suite := test.TimelineBenchSuite{
+		CreateTimeline: func(name string) model.CacheTimeline {
+			return cli.Timeline(name)
+		},
+		Cleanup: func() {
+			for _, tl := range cli.Timelines() {
+				_ = tl.Delete(context.Background())
+			}
+		},
+	}
+	suite.RunAll(b)
+}

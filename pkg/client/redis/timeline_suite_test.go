@@ -30,3 +30,22 @@ func TestTimelineSuite(t *testing.T) {
 	}
 	suite.RunAllTests(t)
 }
+
+// BenchmarkTimelineSuite runs the backend-agnostic timeline benchmarks.
+func BenchmarkTimelineSuite(b *testing.B) {
+	cli := NewClient(getRedisAddr(), "", 0)
+	prefix := fmt.Sprintf("bench_%d_", time.Now().UnixNano())
+	suite := test.TimelineBenchSuite{
+		CreateTimeline: func(name string) model.CacheTimeline {
+			tl := cli.Timeline(prefix + name)
+			_ = tl.Clear(context.Background())
+			return tl
+		},
+		Cleanup: func() {
+			for _, tl := range cli.Timelines() {
+				_ = tl.Delete(context.Background())
+			}
+		},
+	}
+	suite.RunAll(b)
+}
