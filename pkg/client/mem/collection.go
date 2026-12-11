@@ -128,7 +128,7 @@ func (clt *collection) Remove(ctx context.Context, key string, members []string)
 	}
 
 	if len(members) == 0 {
-		return fmt.Errorf("members cannot be empty")
+		return nil // Nothing to remove, as in the redis backend
 	}
 
 	clt.Lock()
