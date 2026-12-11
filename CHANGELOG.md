@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   concurrent use could crash the process with `concurrent map read and map write`.
 - **Bucket (redis)**: concurrent `UpdateWithTs` calls on one key could store an older value over a
   newer one; the timestamp check and the write are now one transaction.
+- **Bucket (redis)**: doc labels were updated read-modify-write, so concurrent `AddLabels` /
+  `RemoveLabels` lost labels (5 of 20 survived in a test) and left the doc and the label index
+  disagreeing; `Delete` racing a label change left index entries behind. Label changes and `Delete`
+  are now transactions. `AddLabels` on a doc that no longer exists returns an error instead of
+  recreating it.
+- **Bucket (redis)**: a label containing `,` was split into several labels and could not be cleaned
+  up on delete. Labels are now escaped in storage (`%`→`%25`, `,`→`%2C`); labels without those
+  characters are stored exactly as before.
 - **Module path** is now `github.com/leonkaihao/cache/v3`. `go.mod` still declared `/v2` while the
   release was tagged v3.0.0, so Go modules rejected that tag and v3 could not be installed.
   Update imports from `github.com/leonkaihao/cache/v2/...` to `github.com/leonkaihao/cache/v3/...`.

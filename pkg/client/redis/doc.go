@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -185,12 +186,39 @@ func (doc *cacheDoc[T]) Time(ctx context.Context) (time.Time, error) {
 	return preTs, nil
 }
 
+// labelEscaper and labelUnescaper encode labels for the comma-separated
+// "labels" hash field. Labels without '%' or ',' are stored unchanged, so
+// data written by earlier versions reads back as before.
+var (
+	labelEscaper   = strings.NewReplacer("%", "%25", ",", "%2C")
+	labelUnescaper = strings.NewReplacer("%2C", ",", "%25", "%")
+)
+
+// encodeLabels formats labels for the doc's labels hash field.
+func encodeLabels(ls model.LabelSet) string {
+	parts := make([]string, 0, len(ls))
+	for l := range ls {
+		parts = append(parts, labelEscaper.Replace(l))
+	}
+	return strings.Join(parts, ",")
+}
+
+// decodeLabels parses the doc's labels hash field.
+func decodeLabels(s string) model.LabelSet {
+	ls := model.LabelSet{}
+	for _, part := range strings.Split(s, ",") {
+		if part != "" {
+			ls[labelUnescaper.Replace(part)] = true
+		}
+	}
+	return ls
+}
+
 func (doc *cacheDoc[T]) Labels(ctx context.Context) (model.LabelSet, error) {
 	ctx, cancel := context.WithTimeout(ctx, doc.bucket.timeout)
 	defer cancel()
 
 	redisCli := doc.bucket.cli.getRedisCli()
-	ret := model.LabelSet{}
 	newKey := formatDocKey(doc.bucket, doc.key)
 
 	labelsStr, err := redisCli.HGet(ctx, newKey, CACHEDOC_LABELS).Result()
@@ -201,82 +229,83 @@ func (doc *cacheDoc[T]) Labels(ctx context.Context) (model.LabelSet, error) {
 		return nil, fmt.Errorf("fail to get labels of cache doc %v: %w", newKey, err)
 	}
 
-	return ret.FromStr(labelsStr), nil
+	return decodeLabels(labelsStr), nil
 }
 
+// AddLabels adds labels to the doc and to the bucket's label index in one
+// optimistic transaction, so concurrent label changes are never lost. It
+// fails for a doc that does not exist rather than recreating it.
 func (doc *cacheDoc[T]) AddLabels(ctx context.Context, labels []string) error {
-	ctx, cancel := context.WithTimeout(ctx, doc.bucket.timeout)
-	defer cancel()
-
-	redisCli := doc.bucket.cli.getRedisCli()
-	labelSet := model.LabelSet{}
-	newKey := formatDocKey(doc.bucket, doc.key)
-
-	// Get existing labels
-	labelsStr, err := redisCli.HGet(ctx, newKey, CACHEDOC_LABELS).Result()
-	if err == nil {
-		labelSet = labelSet.FromStr(labelsStr)
-	} else if err != goredis.Nil {
-		return fmt.Errorf("fail to get existing labels: %w", err)
-	}
-
-	// Add new labels
-	for _, label := range labels {
-		if label == "" {
-			continue
-		}
-		newLabel := formatLabel(doc.bucket, label)
-		if err := redisCli.SAdd(ctx, newLabel, doc.key).Err(); err != nil {
-			return fmt.Errorf("fail to add label %v: %w", label, err)
-		}
-		labelSet[label] = true
-		if err := redisCli.SAdd(ctx, formatBucketLabels(doc.bucket), label).Err(); err != nil {
-			return fmt.Errorf("fail to track label %v: %w", label, err)
-		}
-	}
-
-	if err := redisCli.HSet(ctx, newKey, CACHEDOC_LABELS, labelSet.Format()).Err(); err != nil {
-		return fmt.Errorf("fail to set labels of cache doc %v: %w", newKey, err)
-	}
-
-	return nil
+	return doc.changeLabels(ctx, labels, true)
 }
 
+// RemoveLabels removes labels from the doc and from the bucket's label index
+// in one optimistic transaction.
 func (doc *cacheDoc[T]) RemoveLabels(ctx context.Context, labels []string) error {
+	return doc.changeLabels(ctx, labels, false)
+}
+
+func (doc *cacheDoc[T]) changeLabels(ctx context.Context, labels []string, add bool) error {
 	ctx, cancel := context.WithTimeout(ctx, doc.bucket.timeout)
 	defer cancel()
 
+	valid := make([]string, 0, len(labels))
+	for _, label := range labels {
+		if label != "" {
+			valid = append(valid, label)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+
 	redisCli := doc.bucket.cli.getRedisCli()
-	labelSet := model.LabelSet{}
 	newKey := formatDocKey(doc.bucket, doc.key)
 
-	labelsStr, err := redisCli.HGet(ctx, newKey, CACHEDOC_LABELS).Result()
+	err := watchRetry(ctx, redisCli, func(tx *goredis.Tx) error {
+		labelsStr, err := tx.HGet(ctx, newKey, CACHEDOC_LABELS).Result()
+		switch {
+		case err == goredis.Nil:
+			exists, err := tx.Exists(ctx, newKey).Result()
+			if err != nil {
+				return err
+			}
+			if exists == 0 {
+				if !add {
+					return nil // nothing to remove
+				}
+				return fmt.Errorf("cannot add labels: cache doc %v does not exist", newKey)
+			}
+		case err != nil:
+			return err
+		}
+		labelSet := decodeLabels(labelsStr)
+
+		_, err = tx.TxPipelined(ctx, func(p goredis.Pipeliner) error {
+			for _, label := range valid {
+				if add {
+					p.SAdd(ctx, formatLabel(doc.bucket, label), doc.key)
+					p.SAdd(ctx, formatBucketLabels(doc.bucket), label)
+					labelSet[label] = true
+				} else {
+					p.SRem(ctx, formatLabel(doc.bucket, label), doc.key)
+					delete(labelSet, label)
+				}
+			}
+			p.HSet(ctx, newKey, CACHEDOC_LABELS, encodeLabels(labelSet))
+			return nil
+		})
+		return err
+	}, newKey)
 	if err != nil {
-		if err == goredis.Nil {
-			return nil // No labels to remove, not an error
-		}
-		return fmt.Errorf("fail to get labels for removal: %w", err)
-	}
-
-	labelSet = labelSet.FromStr(labelsStr)
-	for _, label := range labels {
-		if label == "" {
-			continue
-		}
-		newLabel := formatLabel(doc.bucket, label)
-		if err := redisCli.SRem(ctx, newLabel, doc.key).Err(); err != nil {
-			return fmt.Errorf("fail to remove label %v: %w", label, err)
-		}
-		delete(labelSet, label)
-	}
-
-	if err := redisCli.HSet(ctx, newKey, CACHEDOC_LABELS, labelSet.Format()).Err(); err != nil {
 		return fmt.Errorf("fail to update labels of cache doc %v: %w", newKey, err)
 	}
-
 	return nil
 }
 
+// Delete removes the doc, its bucket membership and its label index entries
+// in one optimistic transaction, so a concurrent label change cannot leave
+// index entries behind.
 func (doc *cacheDoc[T]) Delete(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, doc.bucket.timeout)
 	defer cancel()
@@ -291,32 +320,24 @@ func (doc *cacheDoc[T]) Delete(ctx context.Context) error {
 	redisCli := doc.bucket.cli.getRedisCli()
 	newKey := formatDocKey(doc.bucket, doc.key)
 
-	// Get labels for cleanup
-	labelSet := model.LabelSet{}
-	labelsStr, err := redisCli.HGet(ctx, newKey, CACHEDOC_LABELS).Result()
-	if err == nil {
-		labelSet = labelSet.FromStr(labelsStr)
-	} else if err != goredis.Nil {
-		return fmt.Errorf("fail to get labels for deletion: %w", err)
-	}
-
-	// Clean up label indices
-	for label := range labelSet {
-		if err := redisCli.SRem(ctx, formatLabel(doc.bucket, label), doc.key).Err(); err != nil {
-			return fmt.Errorf("fail to remove from label %v: %w", label, err)
+	err := watchRetry(ctx, redisCli, func(tx *goredis.Tx) error {
+		labelsStr, err := tx.HGet(ctx, newKey, CACHEDOC_LABELS).Result()
+		if err != nil && err != goredis.Nil {
+			return fmt.Errorf("fail to get labels for deletion: %w", err)
 		}
-	}
-
-	// Remove from bucket keys
-	if err := redisCli.SRem(ctx, formatBucketKeys(doc.bucket), doc.key).Err(); err != nil {
-		return fmt.Errorf("fail to remove from bucket keys: %w", err)
-	}
-
-	// Delete the document
-	if err := redisCli.Del(ctx, newKey).Err(); err != nil {
+		_, err = tx.TxPipelined(ctx, func(p goredis.Pipeliner) error {
+			for label := range decodeLabels(labelsStr) {
+				p.SRem(ctx, formatLabel(doc.bucket, label), doc.key)
+			}
+			p.SRem(ctx, formatBucketKeys(doc.bucket), doc.key)
+			p.Del(ctx, newKey)
+			return nil
+		})
+		return err
+	}, newKey)
+	if err != nil {
 		return fmt.Errorf("fail to delete doc %v: %w", newKey, err)
 	}
-
 	return nil
 }
 
