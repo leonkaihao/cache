@@ -27,6 +27,9 @@ func NewBucket[T any](cli model.CacheClient, name string, coder model.Coder) (mo
 	if coder == nil {
 		return nil, fmt.Errorf("coder cannot be nil")
 	}
+	if err := model.ValidateName(name); err != nil {
+		return nil, err
+	}
 	return &bucket[T]{
 		name:    name,
 		cli:     c,

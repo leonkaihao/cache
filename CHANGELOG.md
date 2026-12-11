@@ -62,6 +62,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Timeline (redis)**: concurrent non-force writes to the same timestamp could both succeed.
 
 ### Changed
+- **Names (breaking)**: bucket, collection and timeline names must not contain `/` (use `:` for
+  hierarchy). In Redis a name containing `/` could address another object's data (bucket `a/K/x`,
+  key `y` and bucket `a`, key `x/K/y` were the same Redis key) and its `Clear` could delete it.
+  `NewBucket` returns an error wrapping the new `model.ErrInvalidName`; `Collection` and `Timeline`
+  return an object whose methods all return it. The rule is the same in both backends.
 - **Timeline (breaking)**: keys must be non-empty and must not contain `/`. Every method that takes a
   key returns an error wrapping the new `model.ErrInvalidKey` (batch reads report it per key in
   `*model.BatchError`); `model.ValidateTimelineKey` checks a key up front. In the Redis layout `/`

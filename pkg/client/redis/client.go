@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/leonkaihao/cache/v3/internal/glob"
+	"github.com/leonkaihao/cache/v3/internal/invalid"
 	"github.com/leonkaihao/cache/v3/pkg/model"
 	redis "github.com/redis/go-redis/v9"
 )
@@ -85,7 +86,13 @@ func (cli *client) getRedisCli() *redis.Client {
 	return cli.rc
 }
 
+// Collection returns the named collection, creating it on first use. For a
+// name model.ValidateName rejects, it returns a collection whose methods all
+// return that error.
 func (cli *client) Collection(name string) model.CacheCollection {
+	if err := model.ValidateName(name); err != nil {
+		return invalid.NewCollection(name, err)
+	}
 	cli.mu.Lock()
 	defer cli.mu.Unlock()
 
@@ -116,7 +123,13 @@ func (cli *client) RemoveCollection(name string) {
 	delete(cli.collections, name)
 }
 
+// Timeline returns the named timeline, creating it on first use. For a name
+// model.ValidateName rejects, it returns a timeline whose methods all return
+// that error.
 func (cli *client) Timeline(name string) model.CacheTimeline {
+	if err := model.ValidateName(name); err != nil {
+		return invalid.NewTimeline(name, err)
+	}
 	cli.mu.Lock()
 	defer cli.mu.Unlock()
 
