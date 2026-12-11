@@ -10,7 +10,7 @@ type client struct {
 	bkts        map[string]model.CacheBucket
 	collections map[string]model.CacheCollection
 	timelines   map[string]model.CacheTimeline
-	mu          sync.Mutex
+	mu          sync.Mutex // guards bkts, collections and timelines
 }
 
 func NewClient() model.CacheClient {
@@ -26,15 +26,24 @@ func (cli *client) WithBucket(bkt model.CacheBucket) model.CacheBucket {
 	if bkt == nil {
 		return nil
 	}
+	cli.mu.Lock()
+	defer cli.mu.Unlock()
+
 	cli.bkts[bkt.Name()] = bkt
 	return bkt
 }
 
 func (cli *client) Bucket(name string) model.CacheBucket {
+	cli.mu.Lock()
+	defer cli.mu.Unlock()
+
 	return cli.bkts[name]
 }
 
 func (cli *client) Buckets() []model.CacheBucket {
+	cli.mu.Lock()
+	defer cli.mu.Unlock()
+
 	bkts := make([]model.CacheBucket, len(cli.bkts))
 	var i int
 	for _, bkt := range cli.bkts {
@@ -45,10 +54,16 @@ func (cli *client) Buckets() []model.CacheBucket {
 }
 
 func (cli *client) RemoveBucket(bktName string) {
+	cli.mu.Lock()
+	defer cli.mu.Unlock()
+
 	delete(cli.bkts, bktName)
 }
 
 func (cli *client) Collection(name string) model.CacheCollection {
+	cli.mu.Lock()
+	defer cli.mu.Unlock()
+
 	clt, ok := cli.collections[name]
 	if !ok {
 		clt = newCacheCollection(cli, name)
@@ -59,6 +74,9 @@ func (cli *client) Collection(name string) model.CacheCollection {
 }
 
 func (cli *client) Collections() []model.CacheCollection {
+	cli.mu.Lock()
+	defer cli.mu.Unlock()
+
 	result := []model.CacheCollection{}
 	for _, clt := range cli.collections {
 		result = append(result, clt)
@@ -67,6 +85,9 @@ func (cli *client) Collections() []model.CacheCollection {
 }
 
 func (cli *client) RemoveCollection(name string) {
+	cli.mu.Lock()
+	defer cli.mu.Unlock()
+
 	delete(cli.collections, name)
 }
 
