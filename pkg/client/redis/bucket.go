@@ -56,7 +56,9 @@ func (bkt *bucket[T]) Docs(ctx context.Context, keys []string) ([]model.CacheDoc
 		cmds = append(cmds, cmd)
 	}
 
-	if _, err := pipe.Exec(ctx); err != nil && err != goredis.Nil {
+	// A failed command is reported for its key below; only a failed round
+	// trip fails the whole call.
+	if err := execPipe(ctx, pipe); err != nil {
 		return nil, fmt.Errorf("fail to check docs existence: %w", err)
 	}
 
@@ -97,7 +99,9 @@ func (bkt *bucket[T]) Values(ctx context.Context, keys []string) ([]any, error) 
 		cmds = append(cmds, cmd)
 	}
 
-	if _, err := pipe.Exec(ctx); err != nil && err != goredis.Nil {
+	// A failed command is reported for its key below; only a failed round
+	// trip fails the whole call.
+	if err := execPipe(ctx, pipe); err != nil {
 		return nil, fmt.Errorf("fail to get values: %w", err)
 	}
 

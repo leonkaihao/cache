@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Clear` built their `SCAN` pattern from the name unescaped, so a name containing `*`, `?` or `[`
   also deleted other buckets', collections' or timelines' data (clearing bucket `b*` deleted bucket
   `bx`). Names are now escaped in the pattern.
+- **Bucket (redis)**: `Docs` and `Values` failed the whole call when one key's command failed (e.g.
+  `WRONGTYPE`), instead of returning the other keys' results with a `*model.BatchError`, as
+  documented and as the memory backend does.
 - **Module path** is now `github.com/leonkaihao/cache/v3`. `go.mod` still declared `/v2` while the
   release was tagged v3.0.0, so Go modules rejected that tag and v3 could not be installed.
   Update imports from `github.com/leonkaihao/cache/v2/...` to `github.com/leonkaihao/cache/v3/...`.
