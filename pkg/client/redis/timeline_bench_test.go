@@ -288,3 +288,33 @@ func BenchmarkRedisTimeline_FieldFiltering(b *testing.B) {
 		}
 	})
 }
+
+// BenchmarkRedisTimeline_Remove10Keys measures removing a batch of 10 keys
+// with 8 fields each. Redis-only: on the memory backend setup costs orders of
+// magnitude more than the removal itself, so the benchmark never converges.
+func BenchmarkRedisTimeline_Remove10Keys(b *testing.B) {
+	cli := NewClient(getRedisAddr(), "", 0)
+	tl := cli.Timeline(fmt.Sprintf("bench_remove_%d", time.Now().UnixNano()))
+	defer func() { _ = tl.Delete(context.Background()) }()
+	ctx := context.Background()
+	data := map[string]string{}
+	for f := 0; f < 8; f++ {
+		data[fmt.Sprintf("f%d", f)] = "v"
+	}
+	keys := make([]string, 10)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		for k := range keys {
+			keys[k] = fmt.Sprintf("r%d", k)
+			if err := tl.Append(ctx, keys[k], time.Unix(0, 0), data, true); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StartTimer()
+		if err := tl.Remove(ctx, keys); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
