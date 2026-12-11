@@ -47,6 +47,8 @@ func (suite *TimelineTestSuite) RunAllTests(t *testing.T) {
 	t.Run("RetentionAppliesToWrittenFields", suite.TestRetentionAppliesToWrittenFields)
 	t.Run("RetentionDurationAndStrategies", suite.TestRetentionDurationAndStrategies)
 	t.Run("ConcurrentConflictingAppends", suite.TestConcurrentConflictingAppends)
+	t.Run("RemoveCleansUp", suite.TestRemoveCleansUp)
+	t.Run("RemoveGlobLikeKey", suite.TestRemoveGlobLikeKey)
 }
 
 func (suite *TimelineTestSuite) TestAppendAndGetAt(t *testing.T) {
@@ -830,4 +832,70 @@ func (suite *TimelineTestSuite) TestConcurrentConflictingAppends(t *testing.T) {
 		require.Len(t, tline[f], 1)
 		assert.Equal(t, fmt.Sprint(winner), tline[f][0].Value)
 	}
+}
+
+// TestRemoveCleansUp removes several keys at once and checks that data,
+// labels, the key index and the update-time index forget them, while the
+// remaining key is untouched.
+func (suite *TimelineTestSuite) TestRemoveCleansUp(t *testing.T) {
+	tl := suite.CreateTimeline("test_remove_cleanup")
+	defer suite.Cleanup()
+	ctx := context.Background()
+	ts := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	before := ts.Add(-time.Second)
+
+	for i, key := range []string{"k1", "k2", "keep"} {
+		// Different fields per key: Remove must find all of them.
+		require.NoError(t, tl.Append(ctx, key, ts, map[string]string{"shared": "v", fmt.Sprintf("only%d", i): "v"}, false))
+		require.NoError(t, tl.AddKeyLabels(ctx, key, []string{"grp", "l-" + key}))
+	}
+
+	require.NoError(t, tl.Remove(ctx, []string{"k1", "k2", "never-existed"}))
+
+	keys, err := tl.Keys(ctx, model.FilterOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"keep"}, keys)
+	keys, err = tl.Keys(ctx, model.FilterOptions{LabelFilter: [][]string{{"grp"}}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"keep"}, keys)
+	keys, err = tl.Keys(ctx, model.FilterOptions{AfterTs: &before})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"keep"}, keys)
+
+	labels, err := tl.KeyLabels(ctx, "k1")
+	require.NoError(t, err)
+	assert.Empty(t, labels)
+
+	latest, err := tl.GetLatest(ctx, []string{"k1", "k2", "keep"}, model.QueryOptions{})
+	require.NoError(t, err)
+	assert.Nil(t, latest[0])
+	assert.Nil(t, latest[1])
+	require.NotNil(t, latest[2])
+	assert.Len(t, latest[2], 2)
+
+	// A removed key can be written again from scratch.
+	require.NoError(t, tl.Append(ctx, "k1", ts, map[string]string{"shared": "new"}, false))
+	tline, err := tl.Timeline(ctx, "k1", model.QueryOptions{})
+	require.NoError(t, err)
+	assert.Len(t, tline, 1)
+	assert.Equal(t, "new", tline["shared"][0].Value)
+}
+
+// TestRemoveGlobLikeKey checks that key names are taken literally by Remove:
+// removing "k*" must not touch "k1".
+func (suite *TimelineTestSuite) TestRemoveGlobLikeKey(t *testing.T) {
+	tl := suite.CreateTimeline("test_remove_glob")
+	defer suite.Cleanup()
+	ctx := context.Background()
+	ts := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	require.NoError(t, tl.Append(ctx, "k*", ts, map[string]string{"f": "glob"}, false))
+	require.NoError(t, tl.Append(ctx, "k1", ts, map[string]string{"f": "plain"}, false))
+	require.NoError(t, tl.Remove(ctx, []string{"k*"}))
+
+	latest, err := tl.GetLatest(ctx, []string{"k*", "k1"}, model.QueryOptions{})
+	require.NoError(t, err)
+	assert.Nil(t, latest[0])
+	require.NotNil(t, latest[1], "removing k* must not delete k1's data")
+	assert.Equal(t, "plain", latest[1]["f"].Value)
 }
