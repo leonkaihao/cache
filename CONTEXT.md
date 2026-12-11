@@ -21,7 +21,7 @@ Configuration options for a timeline, including retention policies and future ex
 _Avoid_: timeline config, settings
 
 **Retention Policy**:
-Automatic data lifecycle management rules defining how long timeline data is kept. Applied per-field independently: each field retains its MaxCount most recent updates and/or MaxDuration time window.
+Automatic data lifecycle management rules defining how long timeline data is kept. Applied per-field independently: each field retains its MaxCount most recent updates and/or MaxDuration time window, measured from its own latest update. A field is trimmed when it is written; writes to other fields leave it unchanged.
 _Avoid_: TTL, expiration policy, cleanup policy
 
 **Bucket**:
