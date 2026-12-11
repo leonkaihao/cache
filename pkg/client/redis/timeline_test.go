@@ -413,6 +413,6 @@ func skipIfNoRedis(t *testing.T) {
 
 // Helper function to create a test Redis client
 func newTestRedisClient(t *testing.T) model.CacheClient {
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 	return cli
 }

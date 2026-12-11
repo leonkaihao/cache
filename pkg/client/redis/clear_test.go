@@ -20,7 +20,7 @@ import (
 // Helper to get redis client for direct key manipulation
 func getTestRedisClient(t *testing.T) *redis.Client {
 	return redis.NewClient(&redis.Options{
-		Addr: "localhost:6379",
+		Addr: getRedisAddr(),
 		DB:   0,
 	})
 }
@@ -118,7 +118,7 @@ func TestScanAndDeleteByPrefix_ScanFailure(t *testing.T) {
 // Test bucket clear removes orphaned document keys
 func TestBucketClear_RemovesOrphanedDocKeys(t *testing.T) {
 	ctx := context.Background()
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 	redisCli := getTestRedisClient(t)
 	defer redisCli.Close()
 
@@ -155,7 +155,7 @@ func TestBucketClear_RemovesOrphanedDocKeys(t *testing.T) {
 // Test bucket clear removes orphaned label keys
 func TestBucketClear_RemovesOrphanedLabelKeys(t *testing.T) {
 	ctx := context.Background()
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 	redisCli := getTestRedisClient(t)
 	defer redisCli.Close()
 
@@ -188,7 +188,7 @@ func TestBucketClear_RemovesOrphanedLabelKeys(t *testing.T) {
 // Test bucket operations work after clear without empty sets
 func TestBucketClear_OperationsWorkAfterClear(t *testing.T) {
 	ctx := context.Background()
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 
 	bucketName := "test-bucket-after-clear"
 	bkt, err := NewBucket[testData](cli, bucketName, coding.NewJsonCoder())
@@ -217,7 +217,7 @@ func TestBucketClear_OperationsWorkAfterClear(t *testing.T) {
 // Test collection clear removes orphaned member keys
 func TestCollectionClear_RemovesOrphanedKeys(t *testing.T) {
 	ctx := context.Background()
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 	redisCli := getTestRedisClient(t)
 	defer redisCli.Close()
 
@@ -247,7 +247,7 @@ func TestCollectionClear_RemovesOrphanedKeys(t *testing.T) {
 // Test collection operations work after clear
 func TestCollectionClear_OperationsWorkAfterClear(t *testing.T) {
 	ctx := context.Background()
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 
 	collectionName := "test-clt-after-clear"
 	clt := cli.Collection(collectionName)
@@ -274,7 +274,7 @@ func TestCollectionClear_OperationsWorkAfterClear(t *testing.T) {
 // Test timeline clear removes orphaned data hashes
 func TestTimelineClear_RemovesOrphanedDataHashes(t *testing.T) {
 	ctx := context.Background()
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 	redisCli := getTestRedisClient(t)
 	defer redisCli.Close()
 
@@ -305,7 +305,7 @@ func TestTimelineClear_RemovesOrphanedDataHashes(t *testing.T) {
 // Test timeline clear removes orphaned timestamp indexes
 func TestTimelineClear_RemovesOrphanedTimestampIndexes(t *testing.T) {
 	ctx := context.Background()
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 	redisCli := getTestRedisClient(t)
 	defer redisCli.Close()
 
@@ -336,7 +336,7 @@ func TestTimelineClear_RemovesOrphanedTimestampIndexes(t *testing.T) {
 // Test timeline clear removes orphaned label indexes
 func TestTimelineClear_RemovesOrphanedLabelIndexes(t *testing.T) {
 	ctx := context.Background()
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 	redisCli := getTestRedisClient(t)
 	defer redisCli.Close()
 
@@ -369,7 +369,7 @@ func TestTimelineClear_RemovesOrphanedLabelIndexes(t *testing.T) {
 // Test timeline clear removes orphaned global timestamp index
 func TestTimelineClear_RemovesOrphanedGlobalTSIndex(t *testing.T) {
 	ctx := context.Background()
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 	redisCli := getTestRedisClient(t)
 	defer redisCli.Close()
 
@@ -403,7 +403,7 @@ func TestTimelineClear_RemovesOrphanedGlobalTSIndex(t *testing.T) {
 // Test timeline operations work after clear
 func TestTimelineClear_OperationsWorkAfterClear(t *testing.T) {
 	ctx := context.Background()
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 
 	timelineName := "test-tl-after-clear"
 	tl := cli.Timeline(timelineName)
@@ -431,7 +431,7 @@ func TestTimelineClear_OperationsWorkAfterClear(t *testing.T) {
 // Test clearing with special characters in name
 func TestClear_SpecialCharactersInName(t *testing.T) {
 	ctx := context.Background()
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 	redisCli := getTestRedisClient(t)
 	defer redisCli.Close()
 
@@ -456,7 +456,7 @@ func TestClear_SpecialCharactersInName(t *testing.T) {
 // Test clearing already-empty data structures
 func TestClear_EmptyDataStructures(t *testing.T) {
 	ctx := context.Background()
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 
 	// Test bucket
 	bucketName := "test-bucket-empty"
