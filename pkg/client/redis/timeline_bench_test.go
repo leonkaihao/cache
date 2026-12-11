@@ -11,7 +11,7 @@ import (
 
 // BenchmarkRedisTimeline_Append measures write performance
 func BenchmarkRedisTimeline_Append(b *testing.B) {
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 	tl := cli.Timeline("bench_timeline")
 	defer func() { _ = tl.Delete(context.Background()) }()
 
@@ -26,7 +26,7 @@ func BenchmarkRedisTimeline_Append(b *testing.B) {
 }
 
 func BenchmarkRedisTimeline_GetAt(b *testing.B) {
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 	tl := cli.Timeline("bench_timeline")
 	defer func() { _ = tl.Delete(context.Background()) }()
 
@@ -47,7 +47,7 @@ func BenchmarkRedisTimeline_GetAt(b *testing.B) {
 }
 
 func BenchmarkRedisTimeline_GetAt_MultiKey(b *testing.B) {
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 	tl := cli.Timeline("bench_timeline")
 	defer func() { _ = tl.Delete(context.Background()) }()
 
@@ -76,7 +76,7 @@ func BenchmarkRedisTimeline_GetAt_MultiKey(b *testing.B) {
 }
 
 func BenchmarkRedisTimeline_GetLatest(b *testing.B) {
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 	tl := cli.Timeline("bench_timeline")
 	defer func() { _ = tl.Delete(context.Background()) }()
 
@@ -107,7 +107,7 @@ func BenchmarkRedisTimeline_GetLatest(b *testing.B) {
 }
 
 func BenchmarkRedisTimeline_GetRange(b *testing.B) {
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 	tl := cli.Timeline("bench_timeline")
 	defer func() { _ = tl.Delete(context.Background()) }()
 
@@ -128,7 +128,7 @@ func BenchmarkRedisTimeline_GetRange(b *testing.B) {
 }
 
 func BenchmarkRedisTimeline_Timeline(b *testing.B) {
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 	tl := cli.Timeline("bench_timeline")
 	defer func() { _ = tl.Delete(context.Background()) }()
 
@@ -152,7 +152,7 @@ func BenchmarkRedisTimeline_Timeline(b *testing.B) {
 
 // BenchmarkRedisTimeline_KeysWithAfterTs benchmarks time-based key filtering using globalTS ZSET
 func BenchmarkRedisTimeline_KeysWithAfterTs(b *testing.B) {
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 	tl := cli.Timeline("bench_timeline")
 	defer func() { _ = tl.Delete(context.Background()) }()
 
@@ -178,7 +178,7 @@ func BenchmarkRedisTimeline_KeysWithAfterTs(b *testing.B) {
 // BenchmarkRedisTimeline_FieldLevelOperations benchmarks per-field operations
 func BenchmarkRedisTimeline_FieldLevelOperations(b *testing.B) {
 	b.Run("SingleField", func(b *testing.B) {
-		cli := NewClient("localhost:6379", "", 0)
+		cli := NewClient(getRedisAddr(), "", 0)
 		tl := cli.Timeline("bench_timeline")
 		defer func() { _ = tl.Delete(context.Background()) }()
 
@@ -199,7 +199,7 @@ func BenchmarkRedisTimeline_FieldLevelOperations(b *testing.B) {
 	})
 
 	b.Run("TenFields", func(b *testing.B) {
-		cli := NewClient("localhost:6379", "", 0)
+		cli := NewClient(getRedisAddr(), "", 0)
 		tl := cli.Timeline("bench_timeline")
 		defer func() { _ = tl.Delete(context.Background()) }()
 
@@ -222,7 +222,7 @@ func BenchmarkRedisTimeline_FieldLevelOperations(b *testing.B) {
 	})
 
 	b.Run("TwentyFields", func(b *testing.B) {
-		cli := NewClient("localhost:6379", "", 0)
+		cli := NewClient(getRedisAddr(), "", 0)
 		tl := cli.Timeline("bench_timeline")
 		defer func() { _ = tl.Delete(context.Background()) }()
 
@@ -247,7 +247,7 @@ func BenchmarkRedisTimeline_FieldLevelOperations(b *testing.B) {
 
 // BenchmarkRedisTimeline_FieldFiltering benchmarks QueryOptions field filtering
 func BenchmarkRedisTimeline_FieldFiltering(b *testing.B) {
-	cli := NewClient("localhost:6379", "", 0)
+	cli := NewClient(getRedisAddr(), "", 0)
 	tl := cli.Timeline("bench_timeline")
 	defer func() { _ = tl.Delete(context.Background()) }()
 
