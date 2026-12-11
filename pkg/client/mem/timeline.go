@@ -12,8 +12,8 @@ import (
 
 // memTimeline implements the CacheTimeline interface using in-memory storage with field-level time series.
 type memTimeline struct {
-	name string
-	data map[string]*timelineData
+	name      string
+	data      map[string]*timelineData
 	retention model.RetentionPolicy
 	// keyLabels maps each logical key to its set of labels (forward index).
 	keyLabels map[string]map[string]bool
@@ -34,6 +34,19 @@ type timelineData struct {
 // fieldTimeline holds the time series for a single field using a skiplist.
 type fieldTimeline struct {
 	points *skiplist.SkipList // key: int64 (timestamp), value: string (field value)
+}
+
+// floor returns the last point at or before ts, or nil if every point is after ts.
+// O(log n): Find returns the first element >= ts, so step back one when it overshoots.
+func (ft *fieldTimeline) floor(ts int64) *skiplist.Element {
+	elem := ft.points.Find(ts)
+	if elem == nil {
+		return ft.points.Back()
+	}
+	if elem.Key().(int64) > ts {
+		return elem.Prev()
+	}
+	return elem
 }
 
 // normalizeTimestamp truncates a time.Time to microsecond precision and returns microseconds since epoch.
@@ -83,6 +96,21 @@ func (t *memTimeline) Append(ctx context.Context, key string, ts time.Time, data
 	}
 
 	td, ok := t.data[key]
+
+	// Check every field for conflicts before writing any, so a rejected
+	// write leaves no partial data behind.
+	if !force && ok {
+		for fieldName, value := range data {
+			ft, exists := td.fields[fieldName]
+			if !exists {
+				continue
+			}
+			if existingElem := ft.points.Get(tsMicros); existingElem != nil && existingElem.Value.(string) != value {
+				return fmt.Errorf("field '%s' already exists at %s", fieldName, time.UnixMicro(tsMicros).Format(time.RFC3339Nano))
+			}
+		}
+	}
+
 	if !ok {
 		td = &timelineData{fields: make(map[string]*fieldTimeline)}
 		t.data[key] = td
@@ -97,18 +125,6 @@ func (t *memTimeline) Append(ctx context.Context, key string, ts time.Time, data
 			}
 			td.fields[fieldName] = ft
 		}
-
-		// Check for conflicts if force is false
-		if !force {
-			if existingElem := ft.points.Get(tsMicros); existingElem != nil {
-				existingValue := existingElem.Value.(string)
-				if existingValue != value {
-					return fmt.Errorf("field '%s' already exists at %s", fieldName, time.UnixMicro(tsMicros).Format(time.RFC3339Nano))
-				}
-			}
-		}
-
-		// Set the value in the skiplist
 		ft.points.Set(tsMicros, value)
 	}
 
@@ -160,21 +176,7 @@ func (t *memTimeline) GetAt(ctx context.Context, keys []string, ts time.Time, op
 			}
 
 			// Find the latest value at or before ts
-			elem := ft.points.Find(tsMicros)
-			if elem == nil {
-				// No exact match, find the element immediately before
-				elem = ft.points.Front()
-				var lastElem *skiplist.Element
-				for elem != nil {
-					elemTs := elem.Key().(int64)
-					if elemTs > tsMicros {
-						break
-					}
-					lastElem = elem
-					elem = elem.Next()
-				}
-				elem = lastElem
-			}
+			elem := ft.floor(tsMicros)
 
 			if elem != nil {
 				elemTs := elem.Key().(int64)
@@ -262,7 +264,7 @@ func (t *memTimeline) GetRange(ctx context.Context, keys []string, start, end ti
 		var tvs []*model.TimeValue
 		for _, ts := range timestamps {
 			value := make(map[string]*model.FieldTimeValue)
-			
+
 			// For each field, get the value at or before this timestamp
 			for fieldName, ft := range td.fields {
 				if !shouldIncludeField(fieldName, opts.Fields) {
@@ -270,21 +272,7 @@ func (t *memTimeline) GetRange(ctx context.Context, keys []string, start, end ti
 				}
 
 				// Find the latest value at or before ts
-				elem := ft.points.Find(ts)
-				if elem == nil {
-					// No exact match, find the element immediately before
-					elem = ft.points.Front()
-					var lastElem *skiplist.Element
-					for elem != nil {
-						elemTs := elem.Key().(int64)
-						if elemTs > ts {
-							break
-						}
-						lastElem = elem
-						elem = elem.Next()
-					}
-					elem = lastElem
-				}
+				elem := ft.floor(ts)
 
 				if elem != nil {
 					elemTs := elem.Key().(int64)
@@ -469,7 +457,7 @@ func (t *memTimeline) GetAffectedRange(ctx context.Context, key string, inserted
 	var result []*model.TimeValue
 	for _, ts := range timestamps {
 		value := make(map[string]*model.FieldTimeValue)
-		
+
 		// For each field, get the value at or before this timestamp
 		for fieldName, ft := range td.fields {
 			if !shouldIncludeField(fieldName, opts.Fields) {
@@ -477,21 +465,7 @@ func (t *memTimeline) GetAffectedRange(ctx context.Context, key string, inserted
 			}
 
 			// Find the latest value at or before ts
-			elem := ft.points.Find(ts)
-			if elem == nil {
-				// No exact match, find the element immediately before
-				elem = ft.points.Front()
-				var lastElem *skiplist.Element
-				for elem != nil {
-					elemTs := elem.Key().(int64)
-					if elemTs > ts {
-						break
-					}
-					lastElem = elem
-					elem = elem.Next()
-				}
-				elem = lastElem
-			}
+			elem := ft.floor(ts)
 
 			if elem != nil {
 				elemTs := elem.Key().(int64)
