@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/leonkaihao/cache/v2/pkg/client/internal/tlsnap"
 	"github.com/leonkaihao/cache/v2/pkg/consts"
 	"github.com/leonkaihao/cache/v2/pkg/model"
 	redis "github.com/redis/go-redis/v9"
@@ -79,19 +80,6 @@ func decodeMember(member string) (int64, string, error) {
 // normalizeTimestamp truncates a time.Time to microsecond precision and returns microseconds since epoch.
 func normalizeTimestamp(ts time.Time) int64 {
 	return ts.Truncate(time.Microsecond).UnixMicro()
-}
-
-// shouldIncludeField checks if a field should be included based on QueryOptions.
-func shouldIncludeField(fieldName string, fieldsFilter []string) bool {
-	if len(fieldsFilter) == 0 {
-		return true // nil means all fields
-	}
-	for _, f := range fieldsFilter {
-		if f == fieldName {
-			return true
-		}
-	}
-	return false
 }
 
 // Name returns the timeline name.
@@ -189,7 +177,168 @@ func (t *redisTimeline) Insert(ctx context.Context, key string, ts time.Time, da
 	return t.Append(ctx, key, ts, data, force)
 }
 
+// maxPipelineCmds bounds how many commands one pipeline round trip carries,
+// keeping client and server buffers bounded for very large batches.
+const maxPipelineCmds = 4096
+
+// execPerKey queues perKey commands for each of n keys and runs them in as
+// few pipelines as maxPipelineCmds allows: one round trip for typical
+// batches. It returns, per key, a transport error that failed the key's
+// whole pipeline (nil slice when none did); per-command errors are left on
+// the commands for the caller to attribute to keys.
+func execPerKey(ctx context.Context, rc *redis.Client, n, perKey int, queue func(p redis.Pipeliner, i int)) []error {
+	step := n
+	if perKey > 0 && perKey*n > maxPipelineCmds {
+		step = maxPipelineCmds / perKey
+		if step == 0 {
+			step = 1
+		}
+	}
+	var keyErrs []error
+	for lo := 0; lo < n; lo += step {
+		hi := lo + step
+		if hi > n {
+			hi = n
+		}
+		pipe := rc.Pipeline()
+		for i := lo; i < hi; i++ {
+			queue(pipe, i)
+		}
+		if err := execPipe(ctx, pipe); err != nil {
+			if keyErrs == nil {
+				keyErrs = make([]error, n)
+			}
+			for i := lo; i < hi; i++ {
+				keyErrs[i] = err
+			}
+		}
+	}
+	return keyErrs
+}
+
+// execPipe runs pipe and returns an error only when the round trip itself
+// failed. go-redis leaves every command's Err() nil when, for example, the
+// connection cannot be dialed, so that failure is visible only here. When
+// individual commands failed, their errors stay on the commands.
+func execPipe(ctx context.Context, pipe redis.Pipeliner) error {
+	cmds, err := pipe.Exec(ctx)
+	if err == nil || err == redis.Nil {
+		return nil
+	}
+	for _, c := range cmds {
+		if cmdErr(c) != nil {
+			return nil
+		}
+	}
+	return err
+}
+
+// cmdErr returns the command's error, treating redis.Nil (empty) as success.
+func cmdErr(cmd redis.Cmder) error {
+	if err := cmd.Err(); err != nil && err != redis.Nil {
+		return err
+	}
+	return nil
+}
+
+// queryFields returns the fields a query reads: the caller's filter, or
+// every field the timeline has seen.
+func (t *redisTimeline) queryFields(ctx context.Context, opts model.QueryOptions) ([]string, error) {
+	if fields := tlsnap.Fields(opts.Fields); fields != nil {
+		return fields, nil
+	}
+	fields, err := t.cli.getRedisCli().SMembers(ctx, formatTimelineFields(t.name)).Result()
+	if err != nil && err != redis.Nil {
+		return nil, fmt.Errorf("failed to get timeline fields: %w", err)
+	}
+	return fields, nil
+}
+
+// keyFields checks that key exists and returns the fields to read for it,
+// in one round trip when the timeline's field set is needed.
+func (t *redisTimeline) keyFields(ctx context.Context, key string, opts model.QueryOptions) ([]string, error) {
+	rc := t.cli.getRedisCli()
+	pipe := rc.Pipeline()
+	existsCmd := pipe.SIsMember(ctx, formatTimelineKeys(t.name), key)
+	fields := tlsnap.Fields(opts.Fields)
+	var fieldsCmd *redis.StringSliceCmd
+	if fields == nil {
+		fieldsCmd = pipe.SMembers(ctx, formatTimelineFields(t.name))
+	}
+	if err := execPipe(ctx, pipe); err != nil {
+		return nil, fmt.Errorf("failed to check key: %w", err)
+	}
+	if err := cmdErr(existsCmd); err != nil {
+		return nil, fmt.Errorf("failed to check key: %w", err)
+	}
+	if !existsCmd.Val() {
+		return nil, fmt.Errorf("key '%s' not found in timeline '%s'", key, t.name)
+	}
+	if fieldsCmd != nil {
+		if err := cmdErr(fieldsCmd); err != nil {
+			return nil, fmt.Errorf("failed to get timeline fields: %w", err)
+		}
+		fields = fieldsCmd.Val()
+	}
+	return fields, nil
+}
+
+// pointQuery reads at most one point per (key, field), using query to queue
+// the command for a field ZSET, and assembles one state map per key.
+func (t *redisTimeline) pointQuery(ctx context.Context, keys []string, opts model.QueryOptions,
+	query func(p redis.Pipeliner, fieldKey string) *redis.StringSliceCmd) ([]map[string]*model.FieldTimeValue, error) {
+
+	results := make([]map[string]*model.FieldTimeValue, len(keys))
+	fields, err := t.queryFields(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	nf := len(fields)
+	if nf == 0 || len(keys) == 0 {
+		return results, nil
+	}
+
+	cmds := make([]*redis.StringSliceCmd, len(keys)*nf)
+	keyErrs := execPerKey(ctx, t.cli.getRedisCli(), len(keys), nf, func(p redis.Pipeliner, i int) {
+		for j, field := range fields {
+			cmds[i*nf+j] = query(p, formatTimelineField(t.name, keys[i], field))
+		}
+	})
+
+	be := model.NewBatchError(len(keys))
+	for i, key := range keys {
+		if keyErrs != nil && keyErrs[i] != nil {
+			be.Add(key, keyErrs[i])
+			continue
+		}
+		var state map[string]*model.FieldTimeValue
+		for j, field := range fields {
+			cmd := cmds[i*nf+j]
+			if err := cmdErr(cmd); err != nil {
+				be.Add(key, err)
+				state = nil
+				break
+			}
+			members := cmd.Val()
+			if len(members) == 0 {
+				continue
+			}
+			ts, value, err := decodeMember(members[0])
+			if err != nil {
+				continue
+			}
+			if state == nil {
+				state = make(map[string]*model.FieldTimeValue, nf)
+			}
+			state[field] = &model.FieldTimeValue{Time: time.UnixMicro(ts), Value: value}
+		}
+		results[i] = state
+	}
+	return results, be.OrNil()
+}
+
 // GetAt returns the complete merged state at or before ts for each key.
+// One round trip for all keys (two without a field filter).
 func (t *redisTimeline) GetAt(ctx context.Context, keys []string, ts time.Time, opts model.QueryOptions) ([]map[string]*model.FieldTimeValue, error) {
 	select {
 	case <-ctx.Done():
@@ -197,215 +346,14 @@ func (t *redisTimeline) GetAt(ctx context.Context, keys []string, ts time.Time, 
 	default:
 	}
 
-	tsMicros := normalizeTimestamp(ts)
-	redisCli := t.cli.getRedisCli()
-	fieldsKey := formatTimelineFields(t.name)
-	results := make([]map[string]*model.FieldTimeValue, len(keys))
-	be := model.NewBatchError(len(keys))
-
-	// Get all known fields for this timeline
-	fieldNames, err := redisCli.SMembers(ctx, fieldsKey).Result()
-	if err != nil && err != redis.Nil {
-		return nil, fmt.Errorf("failed to get timeline fields: %w", err)
-	}
-
-	// For each key, query all known fields
-	for i, key := range keys {
-		if len(fieldNames) == 0 {
-			results[i] = nil
-			continue
-		}
-
-		// For each field, get the latest value at or before ts
-		pipe := redisCli.Pipeline()
-		cmds := make([]*redis.StringSliceCmd, len(fieldNames))
-
-		for j, fieldName := range fieldNames {
-			if !shouldIncludeField(fieldName, opts.Fields) {
-				continue
-			}
-
-			fieldKey := formatTimelineField(t.name, key, fieldName)
-			// Query for values <= ts, get the last one
-			cmds[j] = pipe.ZRevRangeByScore(ctx, fieldKey, &redis.ZRangeBy{
-				Min:   "-inf",
-				Max:   fmt.Sprintf("%d", tsMicros),
-				Count: 1,
-			})
-		}
-
-		_, _ = pipe.Exec(ctx)
-
-		result := make(map[string]*model.FieldTimeValue)
-		for j, cmd := range cmds {
-			if cmd == nil || !shouldIncludeField(fieldNames[j], opts.Fields) {
-				continue
-			}
-
-			members, err := cmd.Result()
-			if err != nil || len(members) == 0 {
-				// Field doesn't exist for this key, skip it
-				continue
-			}
-
-			fieldTs, fieldValue, err := decodeMember(members[0])
-			if err != nil {
-				continue
-			}
-
-			result[fieldNames[j]] = &model.FieldTimeValue{
-				Time:  time.UnixMicro(fieldTs),
-				Value: fieldValue,
-			}
-		}
-
-		if len(result) == 0 {
-			results[i] = nil
-		} else {
-			results[i] = result
-		}
-	}
-
-	return results, be.OrNil()
-}
-
-// GetRange returns all complete states in [start, end] for each key.
-func (t *redisTimeline) GetRange(ctx context.Context, keys []string, start, end time.Time, opts model.QueryOptions) ([][]*model.TimeValue, error) {
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
-	}
-
-	startMicros := normalizeTimestamp(start)
-	endMicros := normalizeTimestamp(end)
-	redisCli := t.cli.getRedisCli()
-	fieldsKey := formatTimelineFields(t.name)
-	results := make([][]*model.TimeValue, len(keys))
-	be := model.NewBatchError(len(keys))
-
-	// Get all known fields for this timeline
-	fieldNames, err := redisCli.SMembers(ctx, fieldsKey).Result()
-	if err != nil && err != redis.Nil {
-		return nil, fmt.Errorf("failed to get timeline fields: %w", err)
-	}
-
-	for i, key := range keys {
-		if len(fieldNames) == 0 {
-			results[i] = nil
-			continue
-		}
-
-		// Collect all unique timestamps in range from all fields
-		timestampsMap := make(map[int64]bool)
-
-		pipe := redisCli.Pipeline()
-		rangeCmds := make([]*redis.StringSliceCmd, len(fieldNames))
-
-		for j, fieldName := range fieldNames {
-			if !shouldIncludeField(fieldName, opts.Fields) {
-				continue
-			}
-
-			fieldKey := formatTimelineField(t.name, key, fieldName)
-			rangeCmds[j] = pipe.ZRangeByScore(ctx, fieldKey, &redis.ZRangeBy{
-				Min: fmt.Sprintf("%d", startMicros),
-				Max: fmt.Sprintf("%d", endMicros),
-			})
-		}
-
-		_, _ = pipe.Exec(ctx)
-
-		for j, cmd := range rangeCmds {
-			if cmd == nil || !shouldIncludeField(fieldNames[j], opts.Fields) {
-				continue
-			}
-
-			members, err := cmd.Result()
-			if err != nil {
-				continue
-			}
-
-			for _, member := range members {
-				fieldTs, _, err := decodeMember(member)
-				if err == nil {
-					timestampsMap[fieldTs] = true
-				}
-			}
-		}
-
-		// Sort timestamps
-		timestamps := make([]int64, 0, len(timestampsMap))
-		for ts := range timestampsMap {
-			timestamps = append(timestamps, ts)
-		}
-		// Simple bubble sort
-		for a := 0; a < len(timestamps)-1; a++ {
-			for b := a + 1; b < len(timestamps); b++ {
-				if timestamps[a] > timestamps[b] {
-					timestamps[a], timestamps[b] = timestamps[b], timestamps[a]
-				}
-			}
-		}
-
-		// For each timestamp, build complete state
-		var tvs []*model.TimeValue
-		for _, ts := range timestamps {
-			pipe := redisCli.Pipeline()
-			allCmds := make([]*redis.StringSliceCmd, len(fieldNames))
-
-			for j, fieldName := range fieldNames {
-				if !shouldIncludeField(fieldName, opts.Fields) {
-					continue
-				}
-
-				fieldKey := formatTimelineField(t.name, key, fieldName)
-				allCmds[j] = pipe.ZRevRangeByScore(ctx, fieldKey, &redis.ZRangeBy{
-					Min:   "-inf",
-					Max:   fmt.Sprintf("%d", ts),
-					Count: 1,
-				})
-			}
-
-			_, _ = pipe.Exec(ctx)
-
-			value := make(map[string]*model.FieldTimeValue)
-			for j, cmd := range allCmds {
-				if cmd == nil || !shouldIncludeField(fieldNames[j], opts.Fields) {
-					continue
-				}
-
-				members, err := cmd.Result()
-				if err != nil || len(members) == 0 {
-					continue
-				}
-
-				fieldTs, fieldValue, err := decodeMember(members[0])
-				if err != nil {
-					continue
-				}
-
-				value[fieldNames[j]] = &model.FieldTimeValue{
-					Time:  time.UnixMicro(fieldTs),
-					Value: fieldValue,
-				}
-			}
-
-			if len(value) > 0 {
-				tvs = append(tvs, &model.TimeValue{
-					Time:  time.UnixMicro(ts),
-					Value: value,
-				})
-			}
-		}
-
-		results[i] = tvs
-	}
-
-	return results, be.OrNil()
+	by := &redis.ZRangeBy{Min: "-inf", Max: strconv.FormatInt(normalizeTimestamp(ts), 10), Count: 1}
+	return t.pointQuery(ctx, keys, opts, func(p redis.Pipeliner, fieldKey string) *redis.StringSliceCmd {
+		return p.ZRevRangeByScore(ctx, fieldKey, by)
+	})
 }
 
 // GetLatest returns the complete merged state at the most recent timestamp for each key.
+// One round trip for all keys (two without a field filter).
 func (t *redisTimeline) GetLatest(ctx context.Context, keys []string, opts model.QueryOptions) ([]map[string]*model.FieldTimeValue, error) {
 	select {
 	case <-ctx.Done():
@@ -413,68 +361,91 @@ func (t *redisTimeline) GetLatest(ctx context.Context, keys []string, opts model
 	default:
 	}
 
-	redisCli := t.cli.getRedisCli()
-	fieldsKey := formatTimelineFields(t.name)
-	results := make([]map[string]*model.FieldTimeValue, len(keys))
-	be := model.NewBatchError(len(keys))
+	return t.pointQuery(ctx, keys, opts, func(p redis.Pipeliner, fieldKey string) *redis.StringSliceCmd {
+		return p.ZRevRange(ctx, fieldKey, 0, 0)
+	})
+}
 
-	// Get all known fields for this timeline
-	fieldNames, err := redisCli.SMembers(ctx, fieldsKey).Result()
-	if err != nil && err != redis.Nil {
-		return nil, fmt.Errorf("failed to get timeline fields: %w", err)
+// rangeQuery reads, for each key, every field's points in [startMicros, end]
+// plus the last point before startMicros, then merges them into snapshots.
+// All keys share one pipelined round trip.
+func (t *redisTimeline) rangeQuery(ctx context.Context, keys, fields []string, startMicros int64, end string) ([][]*model.TimeValue, *model.BatchError) {
+	results := make([][]*model.TimeValue, len(keys))
+	be := model.NewBatchError(len(keys))
+	nf := len(fields)
+	if nf == 0 || len(keys) == 0 {
+		return results, be
 	}
 
+	inRange := &redis.ZRangeBy{Min: strconv.FormatInt(startMicros, 10), Max: end}
+	prior := &redis.ZRangeBy{Min: "-inf", Max: "(" + strconv.FormatInt(startMicros, 10), Count: 1}
+	rangeCmds := make([]*redis.StringSliceCmd, len(keys)*nf)
+	priorCmds := make([]*redis.StringSliceCmd, len(keys)*nf)
+	keyErrs := execPerKey(ctx, t.cli.getRedisCli(), len(keys), 2*nf, func(p redis.Pipeliner, i int) {
+		for j, field := range fields {
+			fieldKey := formatTimelineField(t.name, keys[i], field)
+			rangeCmds[i*nf+j] = p.ZRangeByScore(ctx, fieldKey, inRange)
+			priorCmds[i*nf+j] = p.ZRevRangeByScore(ctx, fieldKey, prior)
+		}
+	})
+
+	series := make([]tlsnap.Series, 0, nf)
 	for i, key := range keys {
-		if len(fieldNames) == 0 {
-			results[i] = nil
+		if keyErrs != nil && keyErrs[i] != nil {
+			be.Add(key, keyErrs[i])
 			continue
 		}
-
-		// For each field, get the latest value
-		pipe := redisCli.Pipeline()
-		cmds := make([]*redis.StringSliceCmd, len(fieldNames))
-
-		for j, fieldName := range fieldNames {
-			if !shouldIncludeField(fieldName, opts.Fields) {
-				continue
+		series = series[:0]
+		failed := false
+		for j, field := range fields {
+			rc, pc := rangeCmds[i*nf+j], priorCmds[i*nf+j]
+			if err := cmdErr(rc); err != nil {
+				be.Add(key, err)
+				failed = true
+				break
 			}
-
-			fieldKey := formatTimelineField(t.name, key, fieldName)
-			cmds[j] = pipe.ZRevRange(ctx, fieldKey, 0, 0)
+			if err := cmdErr(pc); err != nil {
+				be.Add(key, err)
+				failed = true
+				break
+			}
+			s := tlsnap.Series{Field: field}
+			if members := pc.Val(); len(members) > 0 {
+				if ts, value, err := decodeMember(members[0]); err == nil {
+					s.Prior, s.HasPrior = tlsnap.Point{TS: ts, Value: value}, true
+				}
+			}
+			if members := rc.Val(); len(members) > 0 {
+				s.Points = make([]tlsnap.Point, 0, len(members))
+				for _, m := range members {
+					if ts, value, err := decodeMember(m); err == nil {
+						s.Points = append(s.Points, tlsnap.Point{TS: ts, Value: value})
+					}
+				}
+			}
+			series = append(series, s)
 		}
-
-		_, _ = pipe.Exec(ctx)
-
-		result := make(map[string]*model.FieldTimeValue)
-		for j, cmd := range cmds {
-			if cmd == nil || !shouldIncludeField(fieldNames[j], opts.Fields) {
-				continue
-			}
-
-			members, err := cmd.Result()
-			if err != nil || len(members) == 0 {
-				// Field doesn't exist for this key, skip it
-				continue
-			}
-
-			fieldTs, fieldValue, err := decodeMember(members[0])
-			if err != nil {
-				continue
-			}
-
-			result[fieldNames[j]] = &model.FieldTimeValue{
-				Time:  time.UnixMicro(fieldTs),
-				Value: fieldValue,
-			}
-		}
-
-		if len(result) == 0 {
-			results[i] = nil
-		} else {
-			results[i] = result
+		if !failed {
+			results[i] = tlsnap.Build(series)
 		}
 	}
+	return results, be
+}
 
+// GetRange returns all complete states in [start, end] for each key.
+// Two commands per (key, field), all keys in one round trip.
+func (t *redisTimeline) GetRange(ctx context.Context, keys []string, start, end time.Time, opts model.QueryOptions) ([][]*model.TimeValue, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
+	fields, err := t.queryFields(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	results, be := t.rangeQuery(ctx, keys, fields, normalizeTimestamp(start), strconv.FormatInt(normalizeTimestamp(end), 10))
 	return results, be.OrNil()
 }
 
@@ -490,67 +461,43 @@ func (t *redisTimeline) Timeline(ctx context.Context, key string, opts model.Que
 		return nil, fmt.Errorf("key cannot be empty")
 	}
 
-	redisCli := t.cli.getRedisCli()
-	fieldsKey := formatTimelineFields(t.name)
-
-	exists, err := redisCli.SIsMember(ctx, formatTimelineKeys(t.name), key).Result()
+	fields, err := t.keyFields(ctx, key, opts)
 	if err != nil {
-		return nil, fmt.Errorf("failed to check key: %w", err)
-	}
-	if !exists {
-		return nil, fmt.Errorf("key '%s' not found in timeline '%s'", key, t.name)
+		return nil, err
 	}
 
-	// Get all known fields for this timeline
-	fieldNames, err := redisCli.SMembers(ctx, fieldsKey).Result()
-	if err != nil && err != redis.Nil {
-		return nil, fmt.Errorf("failed to get timeline fields: %w", err)
+	pipe := t.cli.getRedisCli().Pipeline()
+	cmds := make([]*redis.StringSliceCmd, len(fields))
+	for j, field := range fields {
+		cmds[j] = pipe.ZRange(ctx, formatTimelineField(t.name, key, field), 0, -1)
 	}
-
-	// For each field, get all its values
-	pipe := redisCli.Pipeline()
-	cmds := make([]*redis.StringSliceCmd, len(fieldNames))
-
-	for j, fieldName := range fieldNames {
-		if !shouldIncludeField(fieldName, opts.Fields) {
-			continue
-		}
-
-		fieldKey := formatTimelineField(t.name, key, fieldName)
-		cmds[j] = pipe.ZRange(ctx, fieldKey, 0, -1)
+	if err := execPipe(ctx, pipe); err != nil {
+		return nil, fmt.Errorf("failed to read key '%s': %w", key, err)
 	}
-
-	_, _ = pipe.Exec(ctx)
 
 	result := make(map[string][]*model.FieldTimeValue)
 	for j, cmd := range cmds {
-		if cmd == nil || !shouldIncludeField(fieldNames[j], opts.Fields) {
+		if err := cmdErr(cmd); err != nil {
+			return nil, fmt.Errorf("failed to read field '%s': %w", fields[j], err)
+		}
+		members := cmd.Val()
+		if len(members) == 0 {
 			continue
 		}
-
-		members, err := cmd.Result()
-		if err != nil {
-			continue
-		}
-
-		var series []*model.FieldTimeValue
+		points := make([]model.FieldTimeValue, 0, len(members))
+		series := make([]*model.FieldTimeValue, 0, len(members))
 		for _, member := range members {
-			fieldTs, fieldValue, err := decodeMember(member)
+			ts, value, err := decodeMember(member)
 			if err != nil {
 				continue
 			}
-
-			series = append(series, &model.FieldTimeValue{
-				Time:  time.UnixMicro(fieldTs),
-				Value: fieldValue,
-			})
+			points = append(points, model.FieldTimeValue{Time: time.UnixMicro(ts), Value: value})
+			series = append(series, &points[len(points)-1])
 		}
-
 		if len(series) > 0 {
-			result[fieldNames[j]] = series
+			result[fields[j]] = series
 		}
 	}
-
 	return result, nil
 }
 
@@ -566,128 +513,15 @@ func (t *redisTimeline) GetAffectedRange(ctx context.Context, key string, insert
 		return nil, fmt.Errorf("key cannot be empty")
 	}
 
-	insertedMicros := normalizeTimestamp(insertedAt)
-	redisCli := t.cli.getRedisCli()
-	fieldsKey := formatTimelineFields(t.name)
-
-	exists, err := redisCli.SIsMember(ctx, formatTimelineKeys(t.name), key).Result()
+	fields, err := t.keyFields(ctx, key, opts)
 	if err != nil {
-		return nil, fmt.Errorf("failed to check key: %w", err)
+		return nil, err
 	}
-	if !exists {
-		return nil, fmt.Errorf("key '%s' not found in timeline '%s'", key, t.name)
+	results, be := t.rangeQuery(ctx, []string{key}, fields, normalizeTimestamp(insertedAt), "+inf")
+	if err := be.KeyErrors[key]; err != nil {
+		return nil, fmt.Errorf("failed to read key '%s': %w", key, err)
 	}
-
-	// Get all known fields for this timeline
-	fieldNames, err := redisCli.SMembers(ctx, fieldsKey).Result()
-	if err != nil && err != redis.Nil {
-		return nil, fmt.Errorf("failed to get timeline fields: %w", err)
-	}
-
-	// Collect all unique timestamps >= insertedAt from specified fields
-	timestampsMap := make(map[int64]bool)
-
-	pipe := redisCli.Pipeline()
-	rangeCmds := make([]*redis.StringSliceCmd, len(fieldNames))
-
-	for j, fieldName := range fieldNames {
-		if !shouldIncludeField(fieldName, opts.Fields) {
-			continue
-		}
-
-		fieldKey := formatTimelineField(t.name, key, fieldName)
-		rangeCmds[j] = pipe.ZRangeByScore(ctx, fieldKey, &redis.ZRangeBy{
-			Min: fmt.Sprintf("%d", insertedMicros),
-			Max: "+inf",
-		})
-	}
-
-	_, _ = pipe.Exec(ctx)
-
-	for j, cmd := range rangeCmds {
-		if cmd == nil || !shouldIncludeField(fieldNames[j], opts.Fields) {
-			continue
-		}
-
-		members, err := cmd.Result()
-		if err != nil {
-			continue
-		}
-
-		for _, member := range members {
-			fieldTs, _, err := decodeMember(member)
-			if err == nil {
-				timestampsMap[fieldTs] = true
-			}
-		}
-	}
-
-	// Sort timestamps
-	timestamps := make([]int64, 0, len(timestampsMap))
-	for ts := range timestampsMap {
-		timestamps = append(timestamps, ts)
-	}
-	// Simple bubble sort
-	for a := 0; a < len(timestamps)-1; a++ {
-		for b := a + 1; b < len(timestamps); b++ {
-			if timestamps[a] > timestamps[b] {
-				timestamps[a], timestamps[b] = timestamps[b], timestamps[a]
-			}
-		}
-	}
-
-	// For each timestamp, build complete state
-	var result []*model.TimeValue
-	for _, ts := range timestamps {
-		pipe := redisCli.Pipeline()
-		allCmds := make([]*redis.StringSliceCmd, len(fieldNames))
-
-		for j, fieldName := range fieldNames {
-			if !shouldIncludeField(fieldName, opts.Fields) {
-				continue
-			}
-
-			fieldKey := formatTimelineField(t.name, key, fieldName)
-			allCmds[j] = pipe.ZRevRangeByScore(ctx, fieldKey, &redis.ZRangeBy{
-				Min:   "-inf",
-				Max:   fmt.Sprintf("%d", ts),
-				Count: 1,
-			})
-		}
-
-		_, _ = pipe.Exec(ctx)
-
-		value := make(map[string]*model.FieldTimeValue)
-		for j, cmd := range allCmds {
-			if cmd == nil || !shouldIncludeField(fieldNames[j], opts.Fields) {
-				continue
-			}
-
-			members, err := cmd.Result()
-			if err != nil || len(members) == 0 {
-				continue
-			}
-
-			fieldTs, fieldValue, err := decodeMember(members[0])
-			if err != nil {
-				continue
-			}
-
-			value[fieldNames[j]] = &model.FieldTimeValue{
-				Time:  time.UnixMicro(fieldTs),
-				Value: fieldValue,
-			}
-		}
-
-		if len(value) > 0 {
-			result = append(result, &model.TimeValue{
-				Time:  time.UnixMicro(ts),
-				Value: value,
-			})
-		}
-	}
-
-	return result, nil
+	return results[0], nil
 }
 
 // Keys returns all logical keys, optionally filtered by labels and update time.
