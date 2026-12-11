@@ -87,6 +87,74 @@ func (t *redisTimeline) Name() string {
 	return t.name
 }
 
+// appendScript writes one Append atomically: conflict check over every
+// field before any write, the writes themselves (replacing any value at the
+// same timestamp), the field/key/global-timestamp indexes, and retention for
+// the written fields. One round trip, and no window between check and write
+// for concurrent writers. Returns 0, or the name of a conflicting field.
+var appendScript = redis.NewScript(`
+-- KEYS[1] keys set, KEYS[2] fields set, KEYS[3] global ts zset, KEYS[3+i] field i zset
+-- ARGV[1] key, ARGV[2] ts (integer micros), ARGV[3] force (1/0),
+-- ARGV[4] max count, ARGV[5] max duration micros, ARGV[6] strategy min (1/0),
+-- ARGV[5+2i] field i name, ARGV[6+2i] field i value
+local ts = ARGV[2]
+local n = #KEYS - 3
+
+if ARGV[3] ~= '1' then
+  for i = 1, n do
+    local existing = redis.call('ZRANGEBYSCORE', KEYS[3 + i], ts, ts, 'LIMIT', 0, 1)
+    if #existing > 0 then
+      local m = existing[1]
+      local sep = string.find(m, ':', 1, true)
+      if sep == nil or string.sub(m, sep + 1) ~= ARGV[6 + 2 * i] then
+        return ARGV[5 + 2 * i]
+      end
+    end
+  end
+end
+
+local maxCount = tonumber(ARGV[4])
+local maxDur = tonumber(ARGV[5])
+local strategyMin = ARGV[6] == '1'
+
+for i = 1, n do
+  local fk = KEYS[3 + i]
+  redis.call('ZREMRANGEBYSCORE', fk, ts, ts)
+  redis.call('ZADD', fk, ts, ts .. ':' .. ARGV[6 + 2 * i])
+  redis.call('SADD', KEYS[2], ARGV[5 + 2 * i])
+  if maxCount > 0 or maxDur > 0 then
+    local byCount = 0
+    if maxCount > 0 then
+      local count = redis.call('ZCARD', fk)
+      if count > maxCount then byCount = count - maxCount end
+    end
+    local byDur = 0
+    if maxDur > 0 then
+      local latest = redis.call('ZREVRANGE', fk, 0, 0, 'WITHSCORES')
+      local cutoff = tonumber(latest[2]) - maxDur
+      byDur = redis.call('ZCOUNT', fk, '-inf', '(' .. string.format('%.0f', cutoff))
+    end
+    local remove
+    if maxCount == 0 then
+      remove = byDur
+    elseif maxDur == 0 then
+      remove = byCount
+    elseif strategyMin then
+      remove = math.max(byCount, byDur)
+    else
+      remove = math.min(byCount, byDur)
+    end
+    if remove > 0 then
+      redis.call('ZREMRANGEBYRANK', fk, 0, remove - 1)
+    end
+  end
+end
+
+redis.call('SADD', KEYS[1], ARGV[1])
+redis.call('ZADD', KEYS[3], 'GT', ts, ARGV[1])
+return 0
+`)
+
 // Append adds or updates fields at the specified timestamp.
 func (t *redisTimeline) Append(ctx context.Context, key string, ts time.Time, data map[string]string, force bool) error {
 	select {
@@ -103,73 +171,41 @@ func (t *redisTimeline) Append(ctx context.Context, key string, ts time.Time, da
 	}
 
 	tsMicros := normalizeTimestamp(ts)
-	redisCli := t.cli.getRedisCli()
-	keysKey := formatTimelineKeys(t.name)
-	fieldsKey := formatTimelineFields(t.name)
-	globalTSKey := formatTimelineGlobalTS(t.name)
+	t.mu.RLock()
+	policy := t.retention
+	t.mu.RUnlock()
 
-	// Check for field conflicts if force=false
-	if !force {
-		pipe := redisCli.Pipeline()
-		cmds := make(map[string]*redis.StringSliceCmd)
-
-		for fieldName := range data {
-			fieldKey := formatTimelineField(t.name, key, fieldName)
-			cmds[fieldName] = pipe.ZRangeByScore(ctx, fieldKey, &redis.ZRangeBy{
-				Min: fmt.Sprintf("%d", tsMicros),
-				Max: fmt.Sprintf("%d", tsMicros),
-			})
-		}
-
-		_, _ = pipe.Exec(ctx)
-
-		for fieldName, newValue := range data {
-			members, err := cmds[fieldName].Result()
-			if err == nil && len(members) > 0 {
-				// Found existing member at this timestamp
-				_, existingValue, err := decodeMember(members[0])
-				if err == nil && existingValue != newValue {
-					return fmt.Errorf("field '%s' already exists at %s", fieldName, time.UnixMicro(tsMicros).Format(time.RFC3339Nano))
-				}
-			}
-		}
+	keys := make([]string, 3, 3+len(data))
+	keys[0] = formatTimelineKeys(t.name)
+	keys[1] = formatTimelineFields(t.name)
+	keys[2] = formatTimelineGlobalTS(t.name)
+	args := make([]interface{}, 6, 6+2*len(data))
+	args[0] = key
+	args[1] = strconv.FormatInt(tsMicros, 10)
+	args[2] = boolArg(force)
+	args[3] = policy.MaxCount
+	args[4] = policy.MaxDuration.Microseconds()
+	args[5] = boolArg(policy.Strategy == model.RetentionMin)
+	for field, value := range data {
+		keys = append(keys, formatTimelineField(t.name, key, field))
+		args = append(args, field, value)
 	}
 
-	// Write all fields. The member encodes the value, so a different value at
-	// the same timestamp is a different member: drop whatever sits at this
-	// score first so the write replaces it rather than adding a second point.
-	pipe := redisCli.TxPipeline()
-	tsStr := strconv.FormatInt(tsMicros, 10)
-
-	for fieldName, value := range data {
-		fieldKey := formatTimelineField(t.name, key, fieldName)
-		member := encodeMember(tsMicros, value)
-		pipe.ZRemRangeByScore(ctx, fieldKey, tsStr, tsStr)
-		pipe.ZAdd(ctx, fieldKey, redis.Z{Score: float64(tsMicros), Member: member})
-		// Maintain timeline-level field set (union of all fields across all keys)
-		pipe.SAdd(ctx, fieldsKey, fieldName)
-	}
-
-	// Add key to keys set
-	pipe.SAdd(ctx, keysKey, key)
-
-	// Update global timestamp index; GT keeps the key's latest time when
-	// inserting history out of order.
-	pipe.ZAddArgs(ctx, globalTSKey, redis.ZAddArgs{GT: true, Members: []redis.Z{{Score: float64(tsMicros), Member: key}}})
-
-	if _, err := pipe.Exec(ctx); err != nil {
+	res, err := appendScript.Run(ctx, t.cli.getRedisCli(), keys, args...).Result()
+	if err != nil {
 		return fmt.Errorf("failed to write data: %w", err)
 	}
-
-	// Enforce retention policy (best-effort)
-	if err := t.enforceRetention(ctx, key); err != nil {
-		Logger.Error("retention enforcement failed",
-			"key", key,
-			"timeline", t.name,
-			"error", err)
+	if field, conflict := res.(string); conflict {
+		return fmt.Errorf("field '%s' already exists at %s", field, time.UnixMicro(tsMicros).Format(time.RFC3339Nano))
 	}
-
 	return nil
+}
+
+func boolArg(b bool) string {
+	if b {
+		return "1"
+	}
+	return "0"
 }
 
 // Insert adds or updates fields at the specified timestamp (supports out-of-order writes).
@@ -811,93 +847,4 @@ func (t *redisTimeline) GetOptions() model.TimelineOptions {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return model.TimelineOptions{Retention: t.retention}
-}
-
-// enforceRetention removes old time points from each field's ZSET based on retention policy.
-func (t *redisTimeline) enforceRetention(ctx context.Context, key string) error {
-	t.mu.RLock()
-	policy := t.retention
-	t.mu.RUnlock()
-
-	if policy.MaxCount == 0 && policy.MaxDuration == 0 {
-		return nil
-	}
-
-	redisCli := t.cli.getRedisCli()
-	fieldsKey := formatTimelineFields(t.name)
-
-	// Get all known fields for this timeline
-	fieldNames, err := redisCli.SMembers(ctx, fieldsKey).Result()
-	if err != nil && err != redis.Nil {
-		return fmt.Errorf("failed to get timeline fields: %w", err)
-	}
-
-	// For each field, apply retention
-	for _, fieldName := range fieldNames {
-		fieldKey := formatTimelineField(t.name, key, fieldName)
-		count, err := redisCli.ZCard(ctx, fieldKey).Result()
-		if err != nil || count == 0 {
-			continue
-		}
-
-		var countBoundary int64
-		var durationBoundary int64
-
-		// Calculate count boundary
-		if policy.MaxCount > 0 && int(count) > policy.MaxCount {
-			countBoundary = count - int64(policy.MaxCount)
-		}
-
-		// Calculate duration boundary
-		if policy.MaxDuration > 0 {
-			// Get the most recent timestamp
-			members, err := redisCli.ZRevRange(ctx, fieldKey, 0, 0).Result()
-			if err == nil && len(members) > 0 {
-				mostRecentTs, _, err := decodeMember(members[0])
-				if err == nil {
-					cutoffTs := mostRecentTs - policy.MaxDuration.Microseconds()
-
-					// Count how many elements are below cutoff
-					countBelow, err := redisCli.ZCount(ctx, fieldKey, "-inf", fmt.Sprintf("(%d", cutoffTs)).Result()
-					if err == nil {
-						durationBoundary = countBelow
-					}
-				}
-			}
-		}
-
-		// Determine removal boundary based on strategy
-		var removeCount int64
-		if policy.MaxCount == 0 {
-			removeCount = durationBoundary
-		} else if policy.MaxDuration == 0 {
-			removeCount = countBoundary
-		} else {
-			if policy.Strategy == model.RetentionMax {
-				// Keep more data: remove less
-				if countBoundary < durationBoundary {
-					removeCount = countBoundary
-				} else {
-					removeCount = durationBoundary
-				}
-			} else {
-				// RetentionMin: Keep less data: remove more
-				if countBoundary > durationBoundary {
-					removeCount = countBoundary
-				} else {
-					removeCount = durationBoundary
-				}
-			}
-		}
-
-		// Remove old elements from the ZSET
-		if removeCount > 0 {
-			_, err := redisCli.ZPopMin(ctx, fieldKey, removeCount).Result()
-			if err != nil {
-				return fmt.Errorf("failed to remove old elements: %w", err)
-			}
-		}
-	}
-
-	return nil
 }

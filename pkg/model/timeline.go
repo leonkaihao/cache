@@ -131,6 +131,9 @@ type TimelineOptions struct {
 
 // RetentionPolicy defines automatic data lifecycle management rules.
 // In field-level storage, MaxCount and MaxDuration are applied per-field independently.
+// A field is trimmed when it is written (Append/Insert); MaxDuration is measured from
+// the field's own latest point. Writes to other fields leave it unchanged, so a policy
+// set with WithOptions takes effect on each field at its next write.
 type RetentionPolicy struct {
 	MaxCount    int               // Maximum number of time points per field (0 = unlimited)
 	MaxDuration time.Duration     // Maximum age of time points per field (0 = unlimited)

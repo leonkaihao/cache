@@ -3,6 +3,7 @@ package test
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,6 +44,9 @@ func (suite *TimelineTestSuite) RunAllTests(t *testing.T) {
 	t.Run("ForceOverwriteWithRetention", suite.TestForceOverwriteWithRetention)
 	t.Run("OutOfOrderInsertKeepsLatestTs", suite.TestOutOfOrderInsertKeepsLatestTs)
 	t.Run("MissingKey", suite.TestMissingKey)
+	t.Run("RetentionAppliesToWrittenFields", suite.TestRetentionAppliesToWrittenFields)
+	t.Run("RetentionDurationAndStrategies", suite.TestRetentionDurationAndStrategies)
+	t.Run("ConcurrentConflictingAppends", suite.TestConcurrentConflictingAppends)
 }
 
 func (suite *TimelineTestSuite) TestAppendAndGetAt(t *testing.T) {
@@ -725,4 +729,105 @@ func (suite *TimelineTestSuite) TestMissingKey(t *testing.T) {
 	latest, err = tl.GetLatest(ctx, []string{"present"}, model.QueryOptions{})
 	require.NoError(t, err)
 	assert.Nil(t, latest[0])
+}
+
+// TestRetentionAppliesToWrittenFields pins down when retention runs: a field
+// is trimmed when it is written, and writes to other fields leave it alone.
+func (suite *TimelineTestSuite) TestRetentionAppliesToWrittenFields(t *testing.T) {
+	tl := suite.CreateTimeline("test_retention_written")
+	defer suite.Cleanup()
+	ctx := context.Background()
+	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	for i := 0; i < 3; i++ {
+		require.NoError(t, tl.Append(ctx, "key1", base.Add(time.Duration(i)*time.Second), map[string]string{"a": fmt.Sprint(i)}, false))
+	}
+	tl.WithOptions(model.TimelineOptions{Retention: model.RetentionPolicy{MaxCount: 2}})
+
+	require.NoError(t, tl.Append(ctx, "key1", base.Add(10*time.Second), map[string]string{"b": "x"}, false))
+	tline, err := tl.Timeline(ctx, "key1", model.QueryOptions{})
+	require.NoError(t, err)
+	assert.Len(t, tline["a"], 3, "writing b must not trim a")
+
+	require.NoError(t, tl.Append(ctx, "key1", base.Add(11*time.Second), map[string]string{"a": "3"}, false))
+	tline, err = tl.Timeline(ctx, "key1", model.QueryOptions{})
+	require.NoError(t, err)
+	require.Len(t, tline["a"], 2)
+	assert.Equal(t, "2", tline["a"][0].Value)
+	assert.Equal(t, "3", tline["a"][1].Value)
+}
+
+// TestRetentionDurationAndStrategies covers MaxDuration alone and combined
+// with MaxCount under both strategies.
+func (suite *TimelineTestSuite) TestRetentionDurationAndStrategies(t *testing.T) {
+	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name   string
+		policy model.RetentionPolicy
+		want   []string // remaining values after writing 0..4 one second apart
+	}{
+		// Cutoff is latest-3s = 1s; points older than the cutoff go.
+		{"DurationOnly", model.RetentionPolicy{MaxDuration: 3 * time.Second}, []string{"1", "2", "3", "4"}},
+		// Count keeps 3, duration keeps 3 (>= 2s): both agree.
+		{"Max", model.RetentionPolicy{MaxCount: 3, MaxDuration: 2 * time.Second, Strategy: model.RetentionMax}, []string{"2", "3", "4"}},
+		// Count keeps 4, duration keeps 3: Max keeps the larger set.
+		{"MaxKeepsMore", model.RetentionPolicy{MaxCount: 4, MaxDuration: 2 * time.Second, Strategy: model.RetentionMax}, []string{"1", "2", "3", "4"}},
+		// Same limits, Min keeps the smaller set.
+		{"MinKeepsLess", model.RetentionPolicy{MaxCount: 4, MaxDuration: 2 * time.Second, Strategy: model.RetentionMin}, []string{"2", "3", "4"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tl := suite.CreateTimeline("test_retention_" + tc.name)
+			defer suite.Cleanup()
+			ctx := context.Background()
+			tl.WithOptions(model.TimelineOptions{Retention: tc.policy})
+			for i := 0; i < 5; i++ {
+				require.NoError(t, tl.Append(ctx, "key1", base.Add(time.Duration(i)*time.Second), map[string]string{"v": fmt.Sprint(i)}, false))
+			}
+			tline, err := tl.Timeline(ctx, "key1", model.QueryOptions{})
+			require.NoError(t, err)
+			var got []string
+			for _, p := range tline["v"] {
+				got = append(got, p.Value)
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestConcurrentConflictingAppends races non-force writers of different
+// values to the same timestamp: exactly one may win, and its value is stored.
+func (suite *TimelineTestSuite) TestConcurrentConflictingAppends(t *testing.T) {
+	tl := suite.CreateTimeline("test_concurrent_conflict")
+	defer suite.Cleanup()
+	ctx := context.Background()
+	ts := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	const writers = 16
+	var wg sync.WaitGroup
+	errs := make([]error, writers)
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			errs[w] = tl.Append(ctx, "key1", ts, map[string]string{"f": fmt.Sprint(w), "g": fmt.Sprint(w)}, false)
+		}(w)
+	}
+	wg.Wait()
+
+	winner := -1
+	for w, err := range errs {
+		if err == nil {
+			require.Equal(t, -1, winner, "more than one conflicting write succeeded")
+			winner = w
+		}
+	}
+	require.NotEqual(t, -1, winner)
+
+	tline, err := tl.Timeline(ctx, "key1", model.QueryOptions{})
+	require.NoError(t, err)
+	for _, f := range []string{"f", "g"} {
+		require.Len(t, tline[f], 1)
+		assert.Equal(t, fmt.Sprint(winner), tline[f][0].Value)
+	}
 }

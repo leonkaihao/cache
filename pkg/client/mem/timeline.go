@@ -133,8 +133,9 @@ func (t *memTimeline) Append(ctx context.Context, key string, ts time.Time, data
 		t.globalTS[key] = tsMicros
 	}
 
-	// Enforce retention per-field
-	t.enforceRetention(key, td)
+	// Enforce retention on the written fields: retention is per field and
+	// relative to the field's own latest point, so other fields are unchanged.
+	t.enforceRetention(td, data)
 	return nil
 }
 
@@ -719,19 +720,19 @@ func (t *memTimeline) GetOptions() model.TimelineOptions {
 	return model.TimelineOptions{Retention: t.retention}
 }
 
-// enforceRetention removes old time points based on retention policy.
-// Applied per-field independently.
+// enforceRetention removes old time points of the written fields based on
+// the retention policy, per field independently.
 // Must be called with write lock held.
-func (t *memTimeline) enforceRetention(key string, td *timelineData) {
+func (t *memTimeline) enforceRetention(td *timelineData, written map[string]string) {
 	policy := t.retention
 
 	if policy.MaxCount == 0 && policy.MaxDuration == 0 {
 		return
 	}
 
-	// Apply retention to each field independently
-	for _, ft := range td.fields {
-		if ft.points.Len() == 0 {
+	for fieldName := range written {
+		ft := td.fields[fieldName]
+		if ft == nil || ft.points.Len() == 0 {
 			continue
 		}
 
@@ -790,13 +791,8 @@ func (t *memTimeline) enforceRetention(key string, td *timelineData) {
 		}
 
 		// Remove old elements from the skiplist
-		if removeCount > 0 {
-			elem := ft.points.Front()
-			for i := 0; i < removeCount && elem != nil; i++ {
-				nextElem := elem.Next()
-				ft.points.Remove(elem.Key())
-				elem = nextElem
-			}
+		for i := 0; i < removeCount; i++ {
+			ft.points.RemoveFront()
 		}
 	}
 }
