@@ -26,6 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Timeline (redis)**: concurrent non-force writes to the same timestamp could both succeed.
 
 ### Changed
+- **Timeline (breaking)**: keys must be non-empty and must not contain `/`. Every method that takes a
+  key returns an error wrapping the new `model.ErrInvalidKey` (batch reads report it per key in
+  `*model.BatchError`); `model.ValidateTimelineKey` checks a key up front. In the Redis layout `/`
+  separates key and field, so a key such as `a/F/x` read and overwrote fields of key `a`. Field
+  names are not restricted. Both backends enforce the rule. Data written under such keys by earlier
+  versions can still be listed with `Keys` and removed with `Clear`.
 - **Timeline**: retention trims a field when that field is written; writes to other fields leave it
   unchanged. A policy set with `WithOptions` applies to each field at its next write.
 - **Timeline**: `TimeValue` snapshots in one `GetRange`/`GetAffectedRange` result may share

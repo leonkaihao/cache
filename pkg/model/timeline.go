@@ -2,8 +2,30 @@ package model
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"time"
 )
+
+// ErrInvalidKey is returned (wrapped) for a timeline key that cannot be
+// stored unambiguously. Test with errors.Is.
+var ErrInvalidKey = errors.New("invalid timeline key")
+
+// ValidateTimelineKey reports whether key can be used as a timeline key:
+// it must be non-empty and must not contain '/'. In the Redis storage
+// layout '/' separates key and field names, so a key containing it could
+// address another key's data. Field names have no such restriction.
+// Every timeline method that takes a key applies this check.
+func ValidateTimelineKey(key string) error {
+	if key == "" {
+		return fmt.Errorf("%w: key cannot be empty", ErrInvalidKey)
+	}
+	if strings.Contains(key, "/") {
+		return fmt.Errorf("%w: key %q must not contain '/'", ErrInvalidKey, key)
+	}
+	return nil
+}
 
 // TimelineData provides time-indexed state storage where multiple versions
 // of state coexist at different timestamps. It supports sparse field updates,
@@ -117,7 +139,7 @@ type FieldTimeValue struct {
 // TimeValue represents a moment in time with its associated complete state.
 // Each field in Value includes its actual update timestamp.
 type TimeValue struct {
-	Time  time.Time                   // The snapshot timestamp
+	Time  time.Time                  // The snapshot timestamp
 	Value map[string]*FieldTimeValue // Fields with per-field timestamps
 }
 
