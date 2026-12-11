@@ -47,6 +47,7 @@ func (s *TestSuite) RunAll(t *testing.T) {
 	t.Run(s.Name+"/RemovedDocIsGone", s.TestRemovedDocIsGone)
 	t.Run(s.Name+"/ExpiryBelongsToKey", s.TestExpiryBelongsToKey)
 	t.Run(s.Name+"/Scan", s.TestScan)
+	t.Run(s.Name+"/CollectionEmptyArgs", s.TestCollectionEmptyArgs)
 }
 
 // TestBasicCRUD tests basic create, read, update, delete operations
@@ -651,4 +652,25 @@ func (s *TestSuite) TestScan(t *testing.T) {
 	got, err := bkt.Scan(ctx, "*")
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"labelled", "a/b/c", "abc", "a*", "a[1]", "user:1", "user:22"}, got)
+}
+
+// TestCollectionEmptyArgs pins the argument checks both backends share:
+// adding no members or using an empty key is an error, removing no members
+// is a no-op.
+func (s *TestSuite) TestCollectionEmptyArgs(t *testing.T) {
+	ctx := context.Background()
+	cli := s.ClientFactory()
+	clt := cli.Collection("test_collection_empty_args")
+	defer func() { _ = clt.Delete(ctx) }()
+
+	require.NoError(t, clt.Add(ctx, "k", []string{"m"}))
+	assert.Error(t, clt.Add(ctx, "k", nil), "Add with no members")
+	assert.Error(t, clt.Add(ctx, "", []string{"m"}), "Add with empty key")
+	assert.Error(t, clt.Remove(ctx, "", []string{"m"}), "Remove with empty key")
+	assert.NoError(t, clt.Remove(ctx, "k", nil), "Remove with no members")
+	assert.NoError(t, clt.Remove(ctx, "k", []string{}), "Remove with no members")
+
+	mm, err := clt.MembersMap(ctx, "k")
+	require.NoError(t, err)
+	assert.True(t, mm.Exists("m"))
 }
