@@ -101,6 +101,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sort: GetRange over 1000 points 1.5 ms -> 0.31 ms. Field filters are looked up directly.
 
 ### Tests
+- Every test that needs Redis is now behind the `integration` build tag; `make test` / plain
+  `go test ./...` never connect to Redis (redis timeline tests used to connect to `localhost:6379`).
+- New `make test/coverage` (unit + integration, `-race`, fails below `COVERAGE_MIN`, default 80%);
+  CI uploads its `coverage.txt` to Codecov. Shared test suites (`pkg/client/test`) and samples
+  (`cmd/`) are excluded from the figure. Coverage: 36.9% → 91.0%; every library package ≥ 89%.
+- Tests for `pkg/coding`, `pkg/logger`, `pkg/model` labels and members maps, and `internal/invalid`.
 - The shared `TimelineTestSuite` now runs on both backends, with regression tests for the above.
 - New shared `TimelineBenchSuite` with identical workloads for both backends.
 - All Redis tests honour `REDIS_ADDR`.
