@@ -850,11 +850,15 @@ cli := redis.NewClient("localhost:6379", "pass", 0,
 ## Testing
 
 ```bash
-# Run unit tests (Redis timeline tests run here too and need Redis)
+# Run unit tests (no Redis needed; never connects to one)
 make test
 
 # Run integration tests (requires Redis)
 make test/integration
+
+# Run unit + integration tests with coverage; fails below COVERAGE_MIN (default 80%).
+# Writes coverage.txt, excluding pkg/client/test (shared test suites) and cmd/ (samples).
+make test/coverage
 
 # Run benchmarks
 make test/bench
@@ -863,12 +867,12 @@ make test/bench
 go test ./pkg/client/mem/... -run TestBucket -v
 ```
 
-Every Redis test connects to `REDIS_ADDR` (default `localhost:6379`) and writes and deletes
-keys there. Point it at a disposable instance:
+Every Redis test is behind the `integration` build tag, connects to `REDIS_ADDR` (default
+`localhost:6379`) and writes and deletes keys there. Point it at a disposable instance:
 
 ```bash
 docker run -d --rm --name cache-test-redis -p 16379:6379 redis:7-alpine
-REDIS_ADDR=localhost:16379 make test
+REDIS_ADDR=localhost:16379 make test/coverage
 ```
 
 Timeline behaviour is specified once in `pkg/client/test`: `TimelineTestSuite` (functional) and

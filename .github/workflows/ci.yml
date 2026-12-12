@@ -41,17 +41,19 @@ jobs:
     - name: Verify dependencies
       run: go mod verify
 
-    - name: Run tests
+    - name: Run unit tests
       run: make test
+
+    - name: Run unit and integration tests with coverage
+      run: make test/coverage
+      env:
+        REDIS_ADDR: localhost:6379
 
     - name: Upload results to Codecov
       uses: codecov/codecov-action@v5
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
-    - name: Run integration tests
-      run: make test/integration
-      env:
-        REDIS_ADDR: localhost:6379
+        files: coverage.txt
 
   benchmark:
     name: Continuous Benchmarking
