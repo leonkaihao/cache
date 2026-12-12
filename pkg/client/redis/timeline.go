@@ -59,13 +59,8 @@ func formatTimelineGlobalTS(name string) string {
 	return consts.TIMELINE_PREFIX + name + "/" + consts.GLOBAL_TS_SUFFIX
 }
 
-// encodeMember encodes timestamp and value into ZSET member format: "{ts}:{value}".
-// appendScript builds the same format in Lua.
-func encodeMember(tsMicros int64, value string) string {
-	return strconv.FormatInt(tsMicros, 10) + ":" + value
-}
-
-// decodeMember decodes ZSET member format "{ts}:{value}" into timestamp and value.
+// decodeMember decodes ZSET member format "{ts}:{value}" into timestamp and
+// value. appendScript builds members in this format.
 func decodeMember(member string) (int64, string, error) {
 	sep := strings.IndexByte(member, ':')
 	if sep < 0 {

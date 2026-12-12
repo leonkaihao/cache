@@ -5,6 +5,7 @@ package redis
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -508,4 +509,10 @@ func TestRedisTimeline_KeyFormatAndMemberCodec(t *testing.T) {
 	assert.Error(t, err)
 	_, _, err = decodeMember("x:1")
 	assert.Error(t, err)
+}
+
+// encodeMember builds the ZSET member format "{ts}:{value}" that
+// appendScript writes and decodeMember reads.
+func encodeMember(tsMicros int64, value string) string {
+	return strconv.FormatInt(tsMicros, 10) + ":" + value
 }
