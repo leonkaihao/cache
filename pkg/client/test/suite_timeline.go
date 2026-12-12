@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -52,6 +53,7 @@ func (suite *TimelineTestSuite) RunAllTests(t *testing.T) {
 	t.Run("RemoveGlobLikeKey", suite.TestRemoveGlobLikeKey)
 	t.Run("InvalidKeys", suite.TestInvalidKeys)
 	t.Run("LabelFilterMatchesReference", suite.TestLabelFilterMatchesReference)
+	t.Run("RemoveKeyLabels", suite.TestRemoveKeyLabels)
 }
 
 func (suite *TimelineTestSuite) TestAppendAndGetAt(t *testing.T) {
@@ -962,4 +964,42 @@ func (suite *TimelineTestSuite) TestInvalidKeys(t *testing.T) {
 	all, err := tl.Keys(ctx, model.FilterOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"a"}, all)
+}
+
+// TestRemoveKeyLabels checks that removed labels disappear from KeyLabels
+// and from label-filtered Keys, and that the timeline's name and options
+// read back.
+func (suite *TimelineTestSuite) TestRemoveKeyLabels(t *testing.T) {
+	tl := suite.CreateTimeline("test_remove_key_labels")
+	defer suite.Cleanup()
+	ctx := context.Background()
+	ts := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	// Factories may prefix the name to isolate test runs.
+	assert.True(t, strings.HasSuffix(tl.Name(), "test_remove_key_labels"), tl.Name())
+	opts := model.TimelineOptions{Retention: model.RetentionPolicy{MaxCount: 7, Strategy: model.RetentionMin}}
+	assert.Equal(t, opts, tl.WithOptions(opts).GetOptions())
+
+	for _, key := range []string{"k1", "k2"} {
+		require.NoError(t, tl.Append(ctx, key, ts, map[string]string{"f": "v"}, false))
+		require.NoError(t, tl.AddKeyLabels(ctx, key, []string{"a", "b"}))
+	}
+
+	require.NoError(t, tl.RemoveKeyLabels(ctx, "k1", []string{"a", "", "missing"}))
+	labels, err := tl.KeyLabels(ctx, "k1")
+	require.NoError(t, err)
+	assert.Equal(t, model.LabelSet{"b": true}, labels)
+
+	keys, err := tl.Keys(ctx, model.FilterOptions{LabelFilter: [][]string{{"a"}}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"k2"}, keys)
+	keys, err = tl.Keys(ctx, model.FilterOptions{LabelFilter: [][]string{{"b"}}})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"k1", "k2"}, keys)
+
+	require.NoError(t, tl.RemoveKeyLabels(ctx, "k1", nil), "removing nothing")
+	assert.Error(t, tl.RemoveKeyLabels(ctx, "bad/key", []string{"b"}))
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	assert.Error(t, tl.RemoveKeyLabels(cancelled, "k1", []string{"b"}))
 }

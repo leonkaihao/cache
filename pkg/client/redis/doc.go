@@ -148,6 +148,17 @@ func (doc *cacheDoc[T]) SetValueWithTs(ctx context.Context, val any, ts time.Tim
 	return updated, nil
 }
 
+// setFieldIfExistsScript sets one hash field only if the hash exists, so a
+// write through a stale handle cannot leave a partial doc behind.
+var setFieldIfExistsScript = goredis.NewScript(`
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  return 0
+end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+return 1
+`)
+
+// WithTime sets the doc's timestamp. It fails if the doc does not exist.
 func (doc *cacheDoc[T]) WithTime(ctx context.Context, ts time.Time) error {
 	ctx, cancel := context.WithTimeout(ctx, doc.bucket.timeout)
 	defer cancel()
@@ -155,26 +166,54 @@ func (doc *cacheDoc[T]) WithTime(ctx context.Context, ts time.Time) error {
 	redisCli := doc.bucket.cli.getRedisCli()
 	newKey := formatDocKey(doc.bucket, doc.key)
 
-	if err := redisCli.HSet(ctx, newKey, CACHEDOC_TS, ts.UTC().Format(time.RFC3339Nano)).Err(); err != nil {
+	set, err := setFieldIfExistsScript.Run(ctx, redisCli, []string{newKey},
+		CACHEDOC_TS, ts.UTC().Format(time.RFC3339Nano)).Int()
+	if err != nil {
 		return fmt.Errorf("fail to set timestamp of cache doc %v: %w", newKey, err)
 	}
-
+	if set == 0 {
+		return fmt.Errorf("cache doc %v does not exist", newKey)
+	}
 	return nil
+}
+
+// getField reads one field of the doc's hash, and whether the doc exists.
+// A missing field of an existing doc is reported as "" with exists true.
+func (doc *cacheDoc[T]) getField(ctx context.Context, field string) (val string, exists bool, err error) {
+	redisCli := doc.bucket.cli.getRedisCli()
+	newKey := formatDocKey(doc.bucket, doc.key)
+
+	var existsCmd *goredis.IntCmd
+	var getCmd *goredis.StringCmd
+	_, err = redisCli.TxPipelined(ctx, func(p goredis.Pipeliner) error {
+		existsCmd = p.Exists(ctx, newKey)
+		getCmd = p.HGet(ctx, newKey, field)
+		return nil
+	})
+	if err != nil && err != goredis.Nil {
+		return "", false, err
+	}
+	if existsCmd.Val() == 0 {
+		return "", false, nil
+	}
+	return getCmd.Val(), true, nil
 }
 
 func (doc *cacheDoc[T]) Time(ctx context.Context) (time.Time, error) {
 	ctx, cancel := context.WithTimeout(ctx, doc.bucket.timeout)
 	defer cancel()
 
-	redisCli := doc.bucket.cli.getRedisCli()
 	newKey := formatDocKey(doc.bucket, doc.key)
 
-	tsStr, err := redisCli.HGet(ctx, newKey, CACHEDOC_TS).Result()
+	tsStr, exists, err := doc.getField(ctx, CACHEDOC_TS)
 	if err != nil {
-		if err == goredis.Nil {
-			return time.Time{}, fmt.Errorf("timestamp not found for doc %v", newKey)
-		}
 		return time.Time{}, fmt.Errorf("fail to get timestamp of cache doc %v: %w", newKey, err)
+	}
+	if !exists {
+		return time.Time{}, fmt.Errorf("cache doc %v does not exist", newKey)
+	}
+	if tsStr == "" {
+		return time.Time{}, nil // never timestamped, as in the memory backend
 	}
 
 	preTs, err := time.Parse(time.RFC3339Nano, tsStr)
@@ -217,15 +256,14 @@ func (doc *cacheDoc[T]) Labels(ctx context.Context) (model.LabelSet, error) {
 	ctx, cancel := context.WithTimeout(ctx, doc.bucket.timeout)
 	defer cancel()
 
-	redisCli := doc.bucket.cli.getRedisCli()
 	newKey := formatDocKey(doc.bucket, doc.key)
 
-	labelsStr, err := redisCli.HGet(ctx, newKey, CACHEDOC_LABELS).Result()
+	labelsStr, exists, err := doc.getField(ctx, CACHEDOC_LABELS)
 	if err != nil {
-		if err == goredis.Nil {
-			return model.LabelSet{}, nil // No labels is not an error
-		}
 		return nil, fmt.Errorf("fail to get labels of cache doc %v: %w", newKey, err)
+	}
+	if !exists {
+		return nil, fmt.Errorf("cache doc %v does not exist", newKey)
 	}
 
 	return decodeLabels(labelsStr), nil

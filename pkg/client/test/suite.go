@@ -53,6 +53,7 @@ func (s *TestSuite) RunAll(t *testing.T) {
 	t.Run(s.Name+"/CollectionEmptyArgs", s.TestCollectionEmptyArgs)
 	t.Run(s.Name+"/InvalidNames", s.TestInvalidNames)
 	t.Run(s.Name+"/LabelFilterMatchesReference", s.TestLabelFilterMatchesReference)
+	t.Run(s.Name+"/DocTimeAndDeletedReads", s.TestDocTimeAndDeletedReads)
 }
 
 // TestBasicCRUD tests basic create, read, update, delete operations
@@ -720,4 +721,46 @@ func (s *TestSuite) TestInvalidNames(t *testing.T) {
 	okClt := cli.Collection("test:names:ok")
 	defer func() { _ = okClt.Delete(ctx) }()
 	assert.NoError(t, okClt.Add(ctx, "k", []string{"m"}), "':' is allowed")
+}
+
+// TestDocTimeAndDeletedReads pins doc timestamps and reads through a handle
+// whose doc was deleted, which must fail rather than look like an empty doc.
+func (s *TestSuite) TestDocTimeAndDeletedReads(t *testing.T) {
+	ctx := context.Background()
+	bkt, err := s.BucketFactory()
+	require.NoError(t, err)
+	defer func() { _ = bkt.Delete(ctx) }()
+
+	doc, err := bkt.Update(ctx, "timed", &TestData{"v"})
+	require.NoError(t, err)
+	ts, err := doc.Time(ctx)
+	require.NoError(t, err, "a doc never timestamped has the zero time")
+	assert.True(t, ts.IsZero())
+
+	want := time.Date(2024, 5, 6, 7, 8, 9, 123456789, time.FixedZone("X", 3600))
+	require.NoError(t, doc.WithTime(ctx, want))
+	ts, err = doc.Time(ctx)
+	require.NoError(t, err)
+	assert.True(t, want.Equal(ts), "got %v want %v", ts, want)
+	assert.Equal(t, time.UTC, ts.Location())
+
+	labels, err := doc.Labels(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, labels)
+
+	require.NoError(t, doc.Delete(ctx))
+	_, err = doc.Val(ctx)
+	assert.Error(t, err, "Val after Delete")
+	_, err = doc.Time(ctx)
+	assert.Error(t, err, "Time after Delete")
+	_, err = doc.Labels(ctx)
+	assert.Error(t, err, "Labels after Delete")
+	assert.Error(t, doc.WithTime(ctx, want), "WithTime after Delete")
+
+	keys, err := bkt.Scan(ctx, "*")
+	require.NoError(t, err)
+	assert.Empty(t, keys)
+	vals, err := bkt.Values(ctx, []string{"timed"})
+	require.NoError(t, err)
+	assert.Nil(t, vals[0], "WithTime must not recreate a deleted doc")
 }
